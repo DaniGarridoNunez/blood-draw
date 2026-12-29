@@ -1,0 +1,456 @@
+/// Carries out what the app asks of the computer: reading folders, opening, saving and inserting
+/// files, and the clipboard. The reducer only leaves requests, so it stays free of side effects.
+namespace blood_draw
+
+/// Moves on with the path the user chose for `job`. The dialog asked about replacing the file it
+/// showed. When the ending is added here the name is another one, so that is checked again.
+pub fn App.use_path(mut a: App, job: FileJob, path: str) {
+    a.requests.push(match job {
+        .Open => .OpenBoard(path.clone())
+        .InsertImage => .LoadImage { path: path.clone(), replace: false }
+        .ReplaceImage => .LoadImage { path: path.clone(), replace: true }
+        .SaveAs | .ExportPng | .ExportSvg => {
+            let whole = with_extension(path, job.extension())
+            if whole == path { job.write(whole) } else { .Check { job, path: whole } }
+        }
+    })
+}
+
+/// The same for every chosen file. Only images come in numbers.
+pub fn App.use_paths(mut a: App, job: FileJob, paths: [str]) {
+    if paths.len == 0 { return }
+    if job is .InsertImage && paths.len > 1 { a.requests.push(.LoadImages { paths: paths.to_vec(), at: .None }) } else { a.use_path(job, paths[0]) }
+}
+
+/// Puts dropped images on the board around `p`. Without an image it opens the first drawing among
+/// the files, after the question about unsaved changes.
+pub fn App.drop_files(mut a: App, paths: [str], p: Pt) {
+    if !a.takes_drop() { return }
+    let images: Vec<str> = [x.clone() for x in paths if has_extension(x, IMAGE_EXTENSIONS)]
+    if !images.is_empty() {
+        a.requests.push(.LoadImages { paths: images, at: .Some(a.world(p)) })
+        return
+    }
+    for x in paths {
+        if has_extension(x, BOARD_EXTENSIONS) {
+            a.dropped = x.clone()
+            a.leave(.OpenDropped)
+            return
+        }
+    }
+}
+
+/// Makes the board ready for something dropped on it. An open question keeps its place, because
+/// what it asks about must not get lost by a drop.
+pub fn App.takes_drop(mut a: App) -> bool {
+    if a.overlay is .Unsaved(_) | .Replace | .Restore {
+        a.say("Answer the question first")
+        return false
+    }
+    if !(a.overlay is .None) { a.act(.Dismiss) }
+    a.settle_work()
+    a.focus = .Some(.Board)
+    true
+}
+
+/// The request that writes the file of a job that saves.
+pub fn FileJob.write(j: FileJob, path: str) -> Request { if j is .SaveAs { .Save(path.clone()) } else { .Export(path.clone()) } }
+
+/// The last part of a path, for messages and titles.
+pub fn file_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// The file name a save dialog starts with.
+pub fn App.suggested_name(a: App, job: FileJob) -> str {
+    let base = if a.board_name.is_empty() { "drawing" } else { a.board_name.clone() }
+    let ending = std.path.extension(base) ?? ""
+    let stem = if ending.is_empty() { base } else { base[0..base.len() - ending.len() - 1].clone() }
+    "$stem.${job.extension()}"
+}
+
+/// `• diagram.bdraw — Blood Draw`, with the dot while there are unsaved changes.
+pub fn App.title(a: App) -> str {
+    let mark = if a.dirty() { "• " } else { "" }
+    if a.board_name.is_empty() && mark.is_empty() { return "Blood Draw" }
+    "$mark${clip_name(a.shown_name(), 80)} — Blood Draw"
+}
+
+/// The name of the drawing, also before it has a file.
+pub fn App.shown_name(a: App) -> str { if a.board_name.is_empty() { "Untitled" } else { a.board_name.clone() } }
+
+/// The whole path of the folder that holds `path`, so it still names the same folder after a start
+/// from somewhere else.
+pub fn folder_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    (try std.sys.Fs.resolve(if parent.is_empty() { "." } else { parent })).ok()
+}
+
+priv fn io_reason(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "it does not exist"
+        .Denied | .NotPermitted => "permission denied"
+        .IsDir => "it is a folder"
+        .NotDir => "part of its path is not a folder"
+        _ => "the disk reported an error"
+    }
+}
+
+/// Does one request that needs files or the clipboard. Requests that need a window go back to the
+/// caller as `.Some`.
+pub fn App.work(mut a: App, move r: Request) -> Option<Request> needs { ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match move r {
+        .OpenBoard(path) => a.open_board(path)
+        .Save(path) => { let _ = a.save_board(path) }
+        .Check { job, path } => {
+            if (try std.sys.Fs.exists(path)).ok() ?? false {
+                a.pending = .Some((job, path))
+                a.overlay = .Replace
+            } else { a.requests.push(job.write(path)) }
+        }
+        .LoadImage { path, replace } => { let _ = a.load_image(path, replace) }
+        .LoadImages { paths, at } => a.load_images(paths, at)
+        .MakeFolder(path) => a.make_folder(path)
+        .ListFolder(path) => a.list_folder(path)
+        .ResolvePath(path) => a.resolve_path(path)
+        .SaveTo(path) => a.save_to(path)
+        .Paste { at } => match clipboard_image() {
+            .File(path) => { let _ = a.load_image(path, false, .Some(at)) }
+            .Png(png) => { let _ = a.take_image("pasted.png", png, false, .Some(at)) }
+            .None => return .Some(.Paste { at })
+        }
+        .Export(path) if a.export.format is .Svg => {
+            let .Some(svg) = export_svg(mut a) else {
+                a.say("There is nothing to export")
+                return .None
+            }
+            a.write_file(path, svg, "Exported")
+        }
+        other => return .Some(other)
+    }
+    .None
+}
+
+/// Writes a whole file or leaves the old one as it was, and says how it went.
+pub fn App.write_file(mut a: App, path: str, bytes: [u8], done: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            a.fail_with("${file_name(path)} was not saved: ${io_reason(std.sys.IoError { kind, path: at })}")
+            return false
+        }
+    }
+    a.say("$done ${file_name(path)} (${size_text(bytes.len)})")
+    true
+}
+
+/// Says that something went wrong and remembers it for the exit code of a command-line run.
+pub fn App.fail_with(mut a: App, text: str) {
+    a.failed = true
+    a.say(text)
+}
+
+/// Saves the drawing and goes on with what waited for that. Returns whether the file is written.
+pub fn App.save_board(mut a: App, path: str) -> bool needs { std.sys.Fs } {
+    let whole = encode_board(a.whole_doc(), a.ed.prefs, a.ed.cam, a.assets)
+    // A larger file could not be opened again, so the old one stays.
+    let fits = whole.len() <= MAX_BOARD_BYTES
+    if !fits { a.fail_with("${file_name(path)} was not saved: the drawing is larger than ${size_text(MAX_BOARD_BYTES)}") }
+    if !fits || !a.write_file(path, whole, "Saved") {
+        // Nothing may close or replace a drawing that is not on the disk.
+        a.after = .None
+        return false
+    }
+    a.current_path = .Some(path.clone())
+    a.board_name = file_name(path)
+    a.folder = folder_of(path) ?? a.folder.clone()
+    a.saved()
+    true
+}
+
+pub fn App.open_board(mut a: App, path: str) needs { std.sys.Fs } {
+    let name = file_name(path)
+    // An image given in place of a drawing goes onto the board.
+    if has_extension(name, IMAGE_EXTENSIONS) {
+        let _ = a.load_image(path, false)
+        return
+    }
+    let bytes = match try std.sys.Fs.read_regular_bounded(path, MAX_BOARD_BYTES) {
+        .Ok(b) => b
+        .Err(e) => {
+            a.fail_with("$name was not opened: ${io_reason(e)}")
+            return
+        }
+    }
+    match try decode_board(bytes) {
+        .Ok(board) => a.show_board(path, move board)
+        .Err(p) => {
+            let cut_off = p is .NotABoard && has_extension(name, BOARD_EXTENSIONS) && !is_json(bytes)
+            a.fail_with(if cut_off { BoardProblem.Damaged.text(name) } else { p.text(name) })
+        }
+    }
+}
+
+priv fn App.show_board(mut a: App, path: str, move board: Board) needs { std.sys.Fs } {
+    let left = board.left_out()
+    a.show(move board)
+    a.mark_saved()
+    a.board_name = file_name(path)
+    let native = has_extension(path, ["bdraw"])
+    a.current_path = if native { .Some(path.clone()) } else { .None }
+    a.folder = folder_of(path) ?? a.folder.clone()
+    a.say(if left.is_empty() { "Opened ${a.board_name}" } else { "Opened ${a.board_name}. $left" })
+}
+
+/// Puts `board` in place of the drawing. The theme and the panels stay as the user has them.
+pub fn App.show(mut a: App, move board: Board) {
+    let kept = Doc { elements: a.ed.clipboard.clone() }.asset_ids()
+    a.finish_edit()
+    a.ed.load(move board.doc)
+    a.ed.prefs.take_board(board.prefs)
+    a.ed.tool = .Select
+    // Copied images can still be pasted into the new drawing.
+    a.assets.retain(kept)
+    for x in move board.assets.assets { a.assets.adopt(move x) }
+    a.welcome = false
+    a.crowded = false
+    a.after = .None
+    a.overlay = .None
+    match board.cam { .Some(c) => a.ed.cam = c, .None => a.act(.ZoomFit) }
+}
+
+priv fn counted(n: u64, name: str) -> str { if n == 1 { "1 $name" } else { "$n ${name}s" } }
+
+/// What of the file is not on the board, by name, or nothing when all of it is.
+pub fn Board.left_out(b: Board) -> str {
+    let parts: Vec<str> = []
+    if b.skipped > 0 { parts.push("${counted(b.skipped, "image")} could not be read") }
+    if !b.unknown.is_empty() { parts.push("Not supported: ${std.text.join([counted(n, name) for (name, n) in b.unknown], ", ")}") }
+    std.text.join(parts, ". ")
+}
+
+/// Reads an image file onto the board and returns the element that shows it.
+pub fn App.load_image(mut a: App, path: str, replace: bool, at: Option<Pt> = .None) -> Option<u64> needs { std.sys.Fs } {
+    let name = file_name(path)
+    let bytes = try {
+        let size = std.sys.Fs.stat(path)?.len
+        if size > MAX_IMAGE_BYTES {
+            a.fail_with(ImageProblem.TooBig { bytes: size }.text(name))
+            return .None
+        }
+        std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, path: where } => {
+            a.fail_with("$name was not opened: ${io_reason(std.sys.IoError { kind, path: where })}")
+            return .None
+        }
+    }
+    a.image_folder = folder_of(path) ?? a.image_folder.clone()
+    a.take_image(name, bytes.into_vec(), replace, at)
+}
+
+/// Puts several images on the board as one undo step and selects them.
+pub fn App.load_images(mut a: App, paths: [str], at: Option<Pt> = .None) needs { std.sys.Fs } {
+    a.finish_edit()
+    a.ed.begin()
+    let made: Set<u64> = Set.new()
+    let problem = ""
+    let bad: u64 = 0
+    for path in paths {
+        if a.load_image(path, false, at) is .Some(id) { let _ = made.insert(id) } else {
+            bad += 1
+            problem = a.toast.clone()
+        }
+    }
+    a.ed.selection = made.clone()
+    a.ed.commit()
+    if paths.len < 2 { return }
+    if made.is_empty() { a.fail_with(problem) } else {
+        a.say("Inserted ${counted(made.len(), "image")}${if bad == 0 { "" } else { ". $bad could not be read" }}")
+    }
+}
+
+/// Decodes an image and puts it on the board around `at`, or into the selected images when it
+/// replaces them. Returns the new element.
+pub fn App.take_image(mut a: App, name: str, move bytes: Vec<u8>, replace: bool, at: Option<Pt> = .None) -> Option<u64> {
+    let size = bytes.len()
+    let id = match try a.assets.add_checked(name, move bytes) {
+        .Ok(id) => id
+        .Err(p) => {
+            a.fail_with(p.text(name))
+            return .None
+        }
+    }
+    let .Some(asset) = a.assets.get(id) else { return .None }
+    let (w, h) = (asset.w, asset.h)
+    let made: Option<u64> = if replace { .None } else { .Some(a.place_image(id, w, h, at)) }
+    if replace { a.replace_image(id, w, h) }
+    a.say("${if replace { "Replaced with" } else { "Inserted" }} ${clip_name(name, 40)} (${size_text(size)} · $w×$h)")
+    made
+}
+
+/// The share of the window a new image fills at most.
+pub const INSERT_SHARE: f32 = 0.55
+
+/// Screen points between images that would land on the same place.
+priv const CASCADE: f32 = 28.0
+
+/// Places asset `id` at a drop point or in the open workspace and selects it as one undo step.
+/// It steps aside while another image has the same middle.
+priv fn App.place_image(mut a: App, id: u64, w: u32, h: u32, at: Option<Pt>) -> u64 {
+    a.finish_edit()
+    let shown = a.ed.cam.view(a.w, a.h)
+    let k = std.f32.min(std.f32.min(shown.w * INSERT_SHARE / w.to_f32(), shown.h * INSERT_SHARE / h.to_f32()), 1.0)
+    let c = at ?? shown.center()
+    // Leave room for the incoming inspector. Explicit drops always keep the exact pointer position.
+    if at.is_none() && !a.ed.prefs.zen_mode {
+        let inset = PANEL_W + EDGE
+        if a.w < 2.0 * (inset + 18.0) + w.to_f32() * k * a.ed.cam.zoom {
+            c.x += (if a.panel_left { inset } else { -inset }) / (2.0 * a.ed.cam.zoom)
+        }
+    }
+    let step = CASCADE / a.ed.cam.zoom
+    for _ in 0..a.ed.doc.elements.len() {
+        if !a.ed.doc.elements.any({ x => x.kind is .Image && x.center().dist(c) < step / 2.0 }) { break }
+        c = c.add(pt(step, step))
+    }
+    let e = Element { kind: .Image, look: Look { stroke_color: 0x1E1E1E, edges: .Sharp }, image_asset_id: .Some(id) }
+    let (ew, eh) = (w.to_f32() * k, h.to_f32() * k)
+    e.set_bounds(Bounds { x: c.x - ew / 2.0, y: c.y - eh / 2.0, w: ew, h: eh })
+    // Several images at once share the change that is open around them.
+    let own = !a.ed.is_changing()
+    a.ed.begin()
+    let made = a.ed.doc.add(e)
+    a.ed.select_only(made)
+    if own { a.ed.commit() }
+    a.ed.tool = .Select
+    a.welcome = false
+    made
+}
+
+/// Shows asset `id` in every selected image. Each keeps its center and width.
+priv fn App.replace_image(mut a: App, id: u64, w: u32, h: u32) {
+    a.ed.edit_images { mut e =>
+        let c = e.center()
+        let eh = e.w * h.to_f32() / w.to_f32()
+        e.set_bounds(Bounds { x: e.x, y: c.y - eh / 2.0, w: e.w, h: eh })
+        e.image_asset_id = .Some(id)
+        e.crop = .None
+    }
+}
+
+// Folders -------------------------------------------------------------------
+
+/// Reads a folder into the file browser. When that fails the old list stays.
+priv fn App.list_folder(mut a: App, path: str) needs { std.sys.Fs, std.sys.Env } {
+    if a.picker.places.is_empty() { a.picker.places = places() }
+    let folder = (try std.sys.Fs.resolve(if path.is_empty() { "." } else { path })).ok() ?? path.clone()
+    let found = match try std.sys.Fs.list(folder) {
+        .Ok(l) => l
+        .Err(e) => {
+            a.picker.error = "${clip_name(file_name(folder), 40)} cannot be shown: ${io_reason(e)}"
+            return
+        }
+    }
+    let entries: Vec<FileEntry> = []
+    for x in found {
+        if x.hidden || x.name.starts_with(".") { continue }
+        // Follows links, and leaves out what is neither a file nor a folder.
+        let .Some(st) = (try std.sys.Fs.stat(std.path.join(folder, x.name))).ok() else { continue }
+        if st.kind is .File | .Dir { entries.push(FileEntry { name: x.name.clone(), folder: st.kind is .Dir, bytes: st.len }) }
+    }
+    a.picker.path = folder.clone()
+    a.picker.folder = folder
+    a.picker.entries = entries
+    a.picker.sort()
+    a.picker.choose(.None)
+    a.picker.first = 0
+}
+
+/// Makes a folder and goes into it.
+priv fn App.make_folder(mut a: App, path: str) needs { std.sys.Fs, std.sys.Env } {
+    if (try std.sys.Fs.exists(path)).ok() ?? false {
+        a.picker.error = "${clip_name(file_name(path), 40)} exists already"
+        return
+    }
+    match try std.sys.Fs.make_dir_all(path) {
+        .Ok(_) => {
+            a.picker.new_folder = .None
+            a.list_folder(path)
+        }
+        .Err(e) => a.picker.error = "The folder was not made: ${io_reason(e)}"
+    }
+}
+
+/// The usual places that exist here.
+priv fn places() -> Vec<Place> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Place> = []
+    if (try std.sys.Fs.resolve(".")).ok() is .Some(here) { out.push(Place { label: "Current", path: here }) }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        out.push(Place { label: "Home", path: home.clone() })
+        let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+        let named = if std.os.target() is .Linux { match try std.sys.Fs.read_regular_bounded("$config/user-dirs.dirs", 65536) { .Ok(raw) => std.text.from_utf8_lossy(raw), .Err(_) => "" } } else { "" }
+        for p in user_places(named, home) { out.push(p.clone()) }
+    }
+    out.push(Place { label: "/tmp", path: "/tmp" })
+    [p.clone() for p in out if is_folder(p.path)]
+}
+
+/// Desktop, Documents, Downloads and Pictures. A Linux desktop in another language names them in
+/// `user-dirs.dirs`, with lines such as `XDG_DESKTOP_DIR="$$HOME/Escritorio"`.
+pub fn user_places(named: str, home: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for name in ["Desktop", "Documents", "Downloads", "Pictures"] {
+        let path = std.path.join(home, name)
+        let word = std.text.upper(if name == "Downloads" { "Download" } else { name })
+        for line in named.split("\n") {
+            let l = line.trim()
+            let start = "XDG_${word}_DIR=\""
+            if !l.starts_with(start) || !l.ends_with("\"") || l.len() <= start.len() { continue }
+            let value = l[start.len()..l.len() - 1].clone().replace("$$HOME", home)
+            // A place that points at the home folder is switched off.
+            if value.starts_with("/") && value != home && value != "$home/" { path = value }
+        }
+        out.push(Place { label: file_name(path), path })
+    }
+    out
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { match (try std.sys.Fs.stat(path)).ok() { .Some(s) => s.kind is .Dir, .None => false } }
+
+/// Goes to a typed folder, or uses a typed file.
+priv fn App.resolve_path(mut a: App, typed: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = typed.clone()
+    // `join` has put the folder in front of a leading tilde.
+    let tail = file_name(typed)
+    if a.picker.path.trim().starts_with("~") && std.sys.Env.var("HOME") is .Some(home) {
+        let rest = a.picker.path.trim()
+        path = if rest.len() <= 2 { home } else { std.path.join(home, rest[2..rest.len()].clone()) }
+    }
+    if is_folder(path) {
+        a.list_folder(path)
+        return
+    }
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if a.picker.job.saves() {
+        let folder = std.path.parent(path) ?? "/"
+        if !is_folder(folder) {
+            a.picker.error = "There is no folder ${clip_name(folder, 50)}"
+            return
+        }
+        a.save_to(with_extension(path, a.picker.job.extension()))
+        return
+    }
+    if exists { a.finish_picker([path]) } else { a.picker.error = "There is no file or folder ${clip_name(tail, 40)}" }
+}
+
+/// Saves to `path`, after a question when that replaces a file. Enter does not answer it with yes,
+/// because a held Enter key would then replace the file by itself.
+priv fn App.save_to(mut a: App, path: str) needs { std.sys.Fs } {
+    let taken = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !taken {
+        a.finish_picker([path.clone()])
+        return
+    }
+    a.folder = a.picker.folder.clone()
+    a.pending = .Some((a.picker.job, path.clone()))
+    a.overlay = .Replace
+    a.focus = .Some(.Board)
+}

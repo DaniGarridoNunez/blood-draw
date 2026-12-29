@@ -1,0 +1,488 @@
+/// Turns the document into draw layers in screen points: vector batches, text runs, notes and
+/// images, in paint order. Pure data, so a test or an exporter can read what a window would show.
+///
+/// A canvas box draws at most 256 strokes and 128 triangles and silently drops the rest, so every
+/// batch stops well below that. A layer also takes any later element that overlaps nothing above
+/// it, which keeps the number of layers near the depth of the drawing instead of its length.
+namespace blood_draw
+
+pub const MAX_STROKES: u64 = 220
+pub const MAX_TRIS: u64 = 110
+/// From this count on, marks go into any layer with room before a new one opens. A window sorts at
+/// most 256 bands; past those it still paints everything, but no longer in order.
+pub const MAX_LAYERS: u64 = 160
+/// Text smaller than this on screen is drawn as bars.
+pub const MIN_TEXT_PT: f32 = 5.0
+
+/// One stroke in screen points. `round` caps the ends; without it they are cut square.
+@derive(Copy, Eq, Show)
+pub struct Stroke { pub seg: Seg, pub width: f32, pub ink: Ink, pub round: bool = true, pub dash_period: f32 = 0.0, pub dash_duty: f32 = 1.0 }
+
+/// The screen box the stroke covers.
+pub fn Stroke.box(s: Stroke) -> Bounds { Bounds.around([s.seg.a, s.seg.c, s.seg.b]).inflate(s.width / 2.0 + 1.0) }
+
+/// A filled triangle. An edge it shares with a neighbour of the same fill is `joined`: the pixels
+/// on it then belong to exactly one of the two. Without that a window that softens every edge
+/// paints both halves thin, and the background shows through as a hairline.
+@derive(Copy, Eq, Show)
+pub struct Tri { pub a: Pt, pub b: Pt, pub c: Pt, pub ink: Ink, pub joined_ab: bool = false, pub joined_bc: bool = false, pub joined_ca: bool = false }
+
+/// The triangles paint first, then the strokes in order.
+@derive(Eq, Show)
+pub struct VectorBatch { pub strokes: Vec<Stroke> = [], pub tris: Vec<Tri> = [] }
+
+/// One line of text. `at` is its line box.
+@derive(Eq, Show)
+pub struct TextRun { pub text: str, pub at: Bounds, pub size: f32, pub family: FontFamily, pub ink: Ink }
+
+@derive(Eq, Show)
+pub struct TextRunLayer { pub runs: Vec<TextRun> = [] }
+
+@derive(Copy, Eq, Show)
+pub struct NoteBox { pub at: Bounds, pub ink: Ink, pub zoom: f32 }
+
+@derive(Eq, Show)
+pub struct StickyNoteLayer { pub notes: Vec<NoteBox> = [] }
+
+/// An image. `at` is the box around it, which for a turned one is larger than the image itself.
+/// Without a `key` its file is missing. `radius` is for the empty box shown until there are pixels.
+@derive(Eq, Show)
+pub struct ImageBox { pub key: Option<VariantKey>, pub at: Bounds, pub radius: f32, pub alpha: f32 }
+
+@derive(Eq, Show)
+pub struct ImageLayer { pub images: Vec<ImageBox> = [] }
+
+@derive(Eq, Show)
+pub enum Layer { Vector(VectorBatch), Text(TextRunLayer), Sticky(StickyNoteLayer), Image(ImageLayer) }
+
+@derive(Eq, Show)
+pub struct RenderPlan {
+    pub layers: Vec<Layer> = []
+    pub visible: u64 = 0
+    pub culled: u64 = 0
+}
+
+/// What the plan is drawn for.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub cam: Camera = Camera {}
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub theme: Theme = .Light
+    /// Device pixels per screen point, which picks the resolution of images.
+    pub density: f32 = 1.0
+    /// How large marks of a fixed screen size are drawn, such as frame titles. An export scales them.
+    pub mark_scale: f32 = 1.0
+    /// Shows turned images at a lower resolution while they are being turned.
+    pub draft: bool = false
+    /// The largest bitmap an image is drawn from, on its longest side.
+    pub max_edge: u32 = DISPLAY_EDGE
+}
+
+/// The images the plan shows, for the texture cache.
+pub fn RenderPlan.images(p: RenderPlan) -> Vec<VariantKey> {
+    let out: Vec<VariantKey> = []
+    for l in p.layers { if l is .Image(m) { for i in m.images { if i.key is .Some(k) { out.push(k) } } } }
+    out
+}
+
+pub fn Viewport.area(v: Viewport) -> Bounds { Bounds { w: v.w, h: v.h } }
+
+/// Collects one element's marks before they are placed in a layer.
+pub struct Marks { strokes: Vec<Stroke> = [], tris: Vec<Tri> = [] }
+
+priv struct Builder { plan: RenderPlan = RenderPlan {}, boxes: Vec<Vec<Bounds>> = [], view: Viewport }
+
+priv fn Builder.overlaps(b: Builder, layer: u64, at: Bounds) -> bool {
+    for o in b.boxes[layer] { if o.intersects(at) { return true } }
+    false
+}
+
+/// The lowest layer where something over `at` can go without sliding under what it covers.
+/// `joins` says whether it may share the top layer it overlaps.
+priv fn Builder.floor(b: Builder, at: Bounds, joins: fn(Layer) -> bool) -> u64 {
+    let i = b.plan.layers.len()
+    while i > 0 {
+        i -= 1
+        if b.overlaps(i, at) { return if joins(b.plan.layers[i]) { i } else { i + 1 } }
+    }
+    0
+}
+
+/// The first layer from `floor` up that `fits` accepts, or a new one on top.
+priv fn Builder.slot(mut b: Builder, floor: u64, move fresh: Layer, fits: |Layer| -> bool) -> u64 {
+    let n = b.plan.layers.len()
+    for i in floor..n { if fits(b.plan.layers[i]) { return i } }
+    if n >= MAX_LAYERS {
+        for back in 1..=n { if fits(b.plan.layers[n - back]) { return n - back } }
+    }
+    b.plan.layers.push(fresh)
+    b.boxes.push([])
+    n
+}
+
+/// Lifts layer `ix` out so it can grow; the caller puts it back.
+priv fn Builder.take_layer(mut b: Builder, ix: u64) -> Layer { std.mem.replace(mut b.plan.layers[ix], .Vector(VectorBatch {})) }
+
+/// Places marks in batches and splits a group too big for one.
+priv fn Builder.add_marks(mut b: Builder, move m: Marks) {
+    let area = b.view.area()
+    let seen: Vec<Stroke> = [s for s in m.strokes if s.box().intersects(area)]
+    if seen.is_empty() && m.tris.is_empty() { return }
+    let s: u64 = 0
+    let t: u64 = 0
+    while s < seen.len() || t < m.tris.len() {
+        // Every triangle of a group lies under its strokes, so they all go first.
+        let tris = m.tris.slice(t, std.num.min(t + MAX_TRIS, m.tris.len()))
+        t += tris.len()
+        let end = if t < m.tris.len() { s } else { std.num.min(s + MAX_STROKES, seen.len()) }
+        let strokes = seen.slice(s, end)
+        s = end
+        b.add_chunk(strokes, tris)
+    }
+}
+
+priv fn Builder.add_chunk(mut b: Builder, strokes: Vec<Stroke>, tris: Vec<Tri>) {
+    let box: Option<Bounds> = .None
+    for s in strokes {
+        let own = s.box()
+        box = .Some(match box { .Some(o) => o.union(own), .None => own })
+    }
+    for t in tris {
+        let own = Bounds.around([t.a, t.b, t.c])
+        box = .Some(match box { .Some(o) => o.union(own), .None => own })
+    }
+    let .Some(at) = box else { return }
+    let floor = b.floor(at, if tris.is_empty() { is_vector } else { never })
+    let ns = strokes.len()
+    let nt = tris.len()
+    let i = b.slot(floor, .Vector(VectorBatch {}), { l => l is .Vector(v) && v.strokes.len() + ns <= MAX_STROKES && v.tris.len() + nt <= MAX_TRIS })
+    b.plan.layers[i] = match move b.take_layer(i) {
+        .Vector(v) => {
+            v.strokes.append_copy(strokes)
+            v.tris.append_copy(tris)
+            .Vector(v)
+        }
+        other => other
+    }
+    b.boxes[i].push(at)
+}
+
+priv fn is_vector(l: Layer) -> bool { l is .Vector(_) }
+
+priv fn is_text(l: Layer) -> bool { l is .Text(_) }
+
+priv fn is_note(l: Layer) -> bool { l is .Sticky(_) }
+
+priv fn is_image(l: Layer) -> bool { l is .Image(_) }
+
+priv fn never(_l: Layer) -> bool { false }
+
+priv fn Builder.add_text(mut b: Builder, move run: TextRun) {
+    if !run.at.intersects(b.view.area()) { return }
+    let at = run.at
+    let i = b.slot(b.floor(at, is_text), .Text(TextRunLayer {}), { l => l is .Text(_) })
+    b.plan.layers[i] = match move b.take_layer(i) {
+        .Text(t) => {
+            t.runs.push(run)
+            .Text(t)
+        }
+        other => other
+    }
+    b.boxes[i].push(at)
+}
+
+priv fn Builder.add_note(mut b: Builder, note: NoteBox) {
+    let i = b.slot(b.floor(note.at, is_note), .Sticky(StickyNoteLayer {}), { l => l is .Sticky(_) })
+    b.plan.layers[i] = match move b.take_layer(i) {
+        .Sticky(s) => {
+            s.notes.push(note)
+            .Sticky(s)
+        }
+        other => other
+    }
+    b.boxes[i].push(note.at.inflate(12.0 * note.zoom))
+}
+
+priv fn Builder.add_image(mut b: Builder, move image: ImageBox) {
+    let at = image.at
+    let i = b.slot(b.floor(image.at, is_image), .Image(ImageLayer {}), { l => l is .Image(_) })
+    b.plan.layers[i] = match move b.take_layer(i) {
+        .Image(m) => {
+            m.images.push(image)
+            .Image(m)
+        }
+        other => other
+    }
+    b.boxes[i].push(at)
+}
+
+/// The plan of everything on the board that `view` can see.
+pub fn plan_scene(doc: Doc, view: Viewport) -> RenderPlan {
+    let b = Builder { view }
+    let world = view.cam.view(view.w, view.h).inflate(24.0 / view.cam.zoom)
+    for e in doc.elements {
+        let reach = head_size(e.look.stroke_width.px(), std.f32.INFINITY)
+        let covers = if e.kind is .Frame { e.bounds().union(e.title_bounds(view.cam.zoom / view.mark_scale)) } else { e.outer_bounds().inflate(reach) }
+        if !covers.intersects(world) {
+            b.plan.culled += 1
+            continue
+        }
+        b.plan.visible += 1
+        b.add_element(e)
+    }
+    b.plan
+}
+
+/// Eraser targets fade to this share of their opacity until the eraser lifts.
+priv const ERASING_FADE: f32 = 0.22
+
+priv fn Builder.add_element(mut b: Builder, e: Element) {
+    let alpha = std.f32.clamp(e.look.opacity, 0.0, 1.0) * (if e.erasing { ERASING_FADE } else { 1.0 })
+    if alpha <= 0.0 { return }
+    let cam = b.view.cam
+    let theme = b.view.theme
+    let ink = Ink.themed(e.look.stroke_color, theme).fade(alpha)
+    match e.kind {
+        .Image => {
+            let at = cam.bounds_to_screen(e.outer_bounds())
+            if !at.intersects(b.view.area()) { return }
+            let pixels = std.f32.max(e.w, e.h) * cam.zoom * b.view.density
+            let key: Option<VariantKey> = match e.image_asset_id { .Some(id) => .Some(e.variant(id, pixels, b.view.draft, b.view.max_edge)), .None => .None }
+            b.add_image(ImageBox { key, at, radius: if turn_of(e.angle) == 0 { e.image_radius() * cam.zoom } else { 0.0 }, alpha })
+            if e.image_border {
+                let width = std.f32.max(e.look.stroke_width.px() * cam.zoom, 0.5)
+                let c = e.center()
+                b.add_marks(Marks { strokes: [Stroke { seg: cam.seg_to_screen(s.rotate(c, e.angle)), width, ink, round: ink.a >= 1.0 } for s in e.path()] })
+            }
+        }
+        .Frame => {
+            let line = frame_line(theme).fade(alpha)
+            let k = b.view.mark_scale
+            let m = Marks {}
+            for s in e.path() { m.strokes.push(Stroke { seg: cam.seg_to_screen(s), width: 1.25 * k, ink: line }) }
+            b.add_marks(m)
+            let at = cam.bounds_to_screen(e.title_bounds(cam.zoom / k))
+            b.add_text(TextRun { text: e.frame_title(), at, size: FRAME_TITLE_PT * k, family: .Normal, ink: frame_title_ink(theme).fade(alpha) })
+        }
+        .StickyNote => {
+            let fill = Ink.note(e.look.fill_color ?? STICKY_FILL, theme).fade(alpha)
+            if e.angle == 0.0 {
+                b.add_note(NoteBox { at: cam.bounds_to_screen(e.bounds()), ink: fill, zoom: cam.zoom })
+            } else {
+                b.add_marks(Marks { strokes: [box_fill(e, cam, fill)] })
+            }
+        }
+        .Text => ()
+        _ => b.add_marks(shape_marks(e, cam, ink, theme, alpha))
+    }
+    if e.kind is .Frame || e.text.is_empty() { return }
+    b.add_element_text(e, Ink.themed(e.text_rgb(), theme).fade(alpha))
+}
+
+/// The element's text as one run per line, or as bars when it is too small to read.
+priv fn Builder.add_element_text(mut b: Builder, e: Element, ink: Ink) {
+    let cam = b.view.cam
+    let size = e.look.font_size * cam.zoom
+    let lines = e.lines()
+    let bars = Marks {}
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if l.to <= l.from { continue }
+        let o = cam.to_screen(e.line_origin(i, lines.len(), l.w))
+        let at = Bounds { x: o.x, y: o.y, w: l.w * cam.zoom, h: size * LINE_HEIGHT }
+        if size < MIN_TEXT_PT {
+            let mid = at.center().y
+            bars.strokes.push(Stroke { seg: Seg.line(pt(at.x, mid), pt(at.right(), mid)), width: size * 0.55, ink: ink.fade(0.4), round: false })
+        } else {
+            b.add_text(TextRun { text: e.text[l.from..l.to].clone(), at, size, family: e.look.font_family, ink })
+        }
+    }
+    b.add_marks(bars)
+}
+
+pub fn Camera.seg_to_screen(c: Camera, s: Seg) -> Seg {
+    Seg { a: c.to_screen(s.a), c: c.to_screen(s.c), b: c.to_screen(s.b), curved: s.curved }
+}
+
+/// The whole box as one square-cut stroke as wide as the box is high, which stays smooth at any angle.
+priv fn box_fill(e: Element, cam: Camera, ink: Ink) -> Stroke {
+    let b = e.bounds()
+    let line = Seg.line(b.at(0.0, 0.5), b.at(1.0, 0.5)).rotate(e.center(), e.angle)
+    Stroke { seg: cam.seg_to_screen(line), width: b.h * cam.zoom, ink, round: false }
+}
+
+/// Lines closer than this on screen read as a flat tint, so the hatch opens up instead.
+priv const MIN_HATCH_PT: f32 = 4.5
+priv const MAX_HATCH_LINES: f32 = 400.0
+
+/// Fill, outline and arrow heads of a drawn element.
+priv fn shape_marks(e: Element, cam: Camera, ink: Ink, theme: Theme, alpha: f32) -> Marks {
+    let m = Marks {}
+    let zoom = cam.zoom
+    let width = std.f32.max(e.look.stroke_width.px() * zoom, 0.5)
+    if e.takes_fill() && e.look.fill_color is .Some(rgb) {
+        let fill = Ink.themed(rgb, theme).fade(alpha)
+        if e.look.fill_style is .Solid {
+            m.add_solid(e, cam, fill)
+        } else {
+            let reach = pt(e.w, e.h).length()
+            let gap = std.f32.max(std.f32.max(hatch_gap(e.look.stroke_width), MIN_HATCH_PT / zoom), reach / MAX_HATCH_LINES)
+            for s in e.hatching(gap) { m.strokes.push(Stroke { seg: cam.seg_to_screen(s), width: std.f32.max(width / 2.0, 0.5), ink: fill }) }
+        }
+    }
+    let sketch = e.sketch()
+    // Round caps would show as darker dots where translucent curve pieces meet.
+    let round = ink.a >= 1.0 || e.kind.is_linear()
+    let dash = e.look.stroke_width.px()
+    match e.look.stroke_style {
+        .Solid => for s in sketch.outline { m.strokes.push(Stroke { seg: cam.seg_to_screen(s), width, ink, round }) }
+        .Dashed => m.add_dashes(sketch.outline, cam, Stroke { seg: Seg.line(Pt {}, Pt {}), width, ink, round: false }, 6.0 + dash * 2.0, 4.0 + dash * 2.0)
+        .Dotted => m.add_dashes(sketch.outline, cam, Stroke { seg: Seg.line(Pt {}, Pt {}), width: width * 1.2, ink }, 0.0, 3.0 + dash * 2.0)
+    }
+    for t in sketch.solids { m.tris.push(Tri { a: cam.to_screen(t[0]), b: cam.to_screen(t[1]), c: cam.to_screen(t[2]), ink }) }
+    for s in sketch.heads { m.strokes.push(Stroke { seg: cam.seg_to_screen(s), width, ink }) }
+    for p in sketch.dots {
+        let at = cam.to_screen(p)
+        m.strokes.push(Stroke { seg: Seg.line(at, at), width: width * 2.0 + 5.0 * zoom, ink })
+    }
+    m
+}
+
+/// A flat fill: one stroke for a sharp rectangle, else a fan of triangles joined along their
+/// shared edges. The rim of a fan can be hard, so an opaque one gets a thin line of its own color.
+pub fn Marks.add_solid(mut m: Marks, e: Element, cam: Camera, ink: Ink) {
+    if e.kind is .Rectangle && e.look.edges is .Sharp {
+        m.strokes.push(box_fill(e, cam, ink))
+        return
+    }
+    let c = e.center()
+    let path = [cam.seg_to_screen(s.rotate(c, e.angle)) for s in e.path()]
+    let poly = flatten(path)
+    if e.kind.is_linear() {
+        m.add_loop(path, poly, ink)
+        return
+    }
+    if poly.len() < 3 { return }
+    let last = poly.len() - 2
+    for i in 2..=last { m.tris.push(Tri { a: poly[0], b: poly[i - 1], c: poly[i], ink, joined_ab: i > 2, joined_ca: i < last }) }
+    if ink.a < 1.0 { return }
+    for s in path { m.strokes.push(Stroke { seg: s, width: 1.5, ink }) }
+}
+
+/// Whether corners `i` and `k` of an outline with `n` corners are neighbours.
+priv fn on_rim(i: u64, k: u64, n: u64) -> bool { (i + 1) % n == k || (k + 1) % n == i }
+
+/// The fill of a line that closes on itself, which can have bays.
+pub fn Marks.add_loop(mut m: Marks, path: [Seg], outline: [Pt], ink: Ink) {
+    if outline.len() < 3 { return }
+    let closed = outline[0].dist(outline[outline.len() - 1]) <= 0.001
+    let poly = outline[0..if closed { outline.len() - 1 } else { outline.len() }]
+    let n = poly.len()
+    for (i, j, k) in triangulate(poly) {
+        m.tris.push(Tri { a: poly[i], b: poly[j], c: poly[k], ink, joined_ab: !on_rim(i, j, n), joined_bc: !on_rim(j, k, n), joined_ca: !on_rim(k, i, n) })
+    }
+    if ink.a < 1.0 { return }
+    for s in path { m.strokes.push(Stroke { seg: s, width: 1.5, ink }) }
+}
+
+/// Walks the path and lays `dash` long marks `gap` apart, unbroken across its joints. A zero
+/// `dash` gives dots. Marks that would touch on screen are drawn as a faint solid line.
+priv fn Marks.add_dashes(mut m: Marks, path: [Seg], cam: Camera, like: Stroke, dash: f32, gap: f32) {
+    let period = dash + gap
+    if period * cam.zoom < 3.0 {
+        for s in path { m.strokes.push(Stroke { seg: cam.seg_to_screen(s), ink: like.ink.fade(0.6), ..like }) }
+        return
+    }
+    // Distance from the start of the current period.
+    let phase: f32 = 0.0
+    let before: Option<Pt> = .None
+    for s in path {
+        // A rough outline restarts at a new place for each side.
+        if before is .Some(p) && p.dist(s.a) > 0.01 { phase = 0.0 }
+        before = .Some(s.b)
+        let line = flatten([s])
+        for i in 1..line.len() {
+            let a = line[i - 1]
+            let b = line[i]
+            let length = a.dist(b)
+            let at: f32 = 0.0
+            while at < length {
+                let inked = phase < dash || (dash == 0.0 && phase == 0.0)
+                let run = std.f32.min((if phase < dash { dash } else { period }) - phase, length - at)
+                if inked {
+                    let from = cam.to_screen(a.lerp(b, at / length))
+                    let to = if dash == 0.0 { from } else { cam.to_screen(a.lerp(b, (at + run) / length)) }
+                    m.strokes.push(Stroke { seg: Seg.line(from, to), ..like })
+                }
+                at += std.f32.max(run, 0.001)
+                phase += run
+                if phase >= period - 0.0005 { phase = 0.0 }
+            }
+        }
+    }
+}
+
+/// Side of a grid dot, in points.
+priv const DOT: f32 = 2.0
+
+/// The dot grid: one dashed line per row, so a full window of dots costs a few dozen strokes.
+pub fn plan_grid(view: Viewport) -> VectorBatch {
+    let step = GRID * view.cam.zoom
+    while step < 16.0 { step *= 2.0 }
+    while step > 48.0 { step /= 2.0 }
+    let ink = if view.theme is .Dark { Ink { r: 255, g: 255, b: 255, a: 0.075 } } else { Ink { r: 40, g: 32, b: 24, a: 0.17 } }
+    // A dash is cut at pixel edges, so a dot keeps its shape only on whole pixels.
+    let x0 = std.f32.round(std.f32.rem_euclid(-view.cam.x * view.cam.zoom, step) - step) - DOT / 2.0
+    let y = std.f32.rem_euclid(-view.cam.y * view.cam.zoom, step)
+    let out = VectorBatch {}
+    while y < view.h && out.strokes.len() < MAX_STROKES {
+        let row = std.f32.round(y)
+        out.strokes.push(Stroke { seg: Seg.line(pt(x0, row), pt(view.w + step, row)), width: DOT, ink, round: false, dash_period: step, dash_duty: DOT / step })
+        y += step
+    }
+    out
+}
+
+/// The live overview: every element as a block, and the part of the board the window shows.
+@derive(Eq, Show)
+pub struct MinimapPlan { pub blocks: Vec<VectorBatch> = [], pub window: Bounds = Bounds {}, pub cam: Camera = Camera {} }
+
+/// World points around the content that the overview keeps free.
+priv const MINIMAP_MARGIN: f32 = 60.0
+priv const MINIMAP_BLOCKS: u64 = 880
+
+/// `held` is the scale to keep while the overview is dragged. Without it everything fits.
+pub fn plan_minimap(doc: Doc, view: Viewport, w: f32, h: f32, held: Option<Camera> = .None) -> MinimapPlan {
+    let shown = view.cam.view(view.w, view.h)
+    let all = (match doc.extent(Set.new()) { .Some(b) => b.union(shown), .None => shown }).inflate(MINIMAP_MARGIN)
+    let zoom = std.f32.min(w / all.w, h / all.h)
+    let c = all.center()
+    let cam = held ?? Camera { x: c.x - w / zoom / 2.0, y: c.y - h / zoom / 2.0, zoom }
+    let out = MinimapPlan { window: cam.bounds_to_screen(shown), cam }
+    let stride = doc.elements.len() / MINIMAP_BLOCKS + 1
+    let batch = VectorBatch {}
+    for i in 0..doc.elements.len() {
+        if i % stride != 0 { continue }
+        if batch.strokes.len() >= MAX_STROKES { out.blocks.push(std.mem.replace(mut batch, VectorBatch {})) }
+        batch.strokes.push(minimap_mark(doc.elements[i], cam, view.theme))
+    }
+    if !batch.strokes.is_empty() { out.blocks.push(batch) }
+    out
+}
+
+priv fn minimap_mark(e: Element, cam: Camera, theme: Theme) -> Stroke {
+    let line = Ink.themed(e.look.stroke_color, theme)
+    if e.kind.has_points() && e.points.len() > 1 {
+        let p = e.world_points()
+        return Stroke { seg: cam.seg_to_screen(Seg.line(p[0], p[p.len() - 1])), width: 1.0, ink: line.fade(0.45) }
+    }
+    let ink = match e.kind {
+        .Frame => line.fade(0.08)
+        .StickyNote => Ink.note(e.look.fill_color ?? STICKY_FILL, theme)
+        .Text => line.fade(0.3)
+        _ => match e.look.fill_color { .Some(c) => Ink.themed(c, theme), .None => line.fade(0.22) }
+    }
+    let fill = box_fill(e, cam, ink)
+    Stroke { width: std.f32.max(fill.width, 1.5), ..fill }
+}

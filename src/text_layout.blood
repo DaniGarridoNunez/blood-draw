@@ -1,0 +1,244 @@
+/// Lays text out from the advances of the bundled fonts, so sizes and carets need no window.
+namespace blood_draw
+
+/// Line pitch as a multiple of the font size.
+pub const LINE_HEIGHT: f32 = 1.25
+/// World units between the edge of a shape or note and its text.
+pub const TEXT_PAD: f32 = 10.0
+
+/// Width of one character as a fraction of the font size.
+pub fn advance(ch: u32, family: FontFamily) -> f32 {
+    if ch >= 0x2E80 { return 1.0 }
+    let i = (if ch < ADVANCE_FIRST { 0u32 } else { ch - ADVANCE_FIRST }).to_u64()
+    if i >= ADVANCE_COUNT { return 0.6 }
+    let units = match family {
+        .Hand => ADVANCE_HAND[i]
+        .Normal => ADVANCE_NORMAL[i]
+        .Code => ADVANCE_CODE[i]
+    }
+    units.to_f32() / 1000.0
+}
+
+/// The end of the character at byte `at` as a reader sees it: a letter with its accents, or an
+/// emoji with all its parts.
+pub fn glyph_end(text: [u8], at: u64) -> u64 {
+    // Plain letters followed by plain letters need no look into the Unicode tables.
+    if at + 1 < text.len && text[at] < 0x80 && text[at + 1] < 0x80 { return at + 1 }
+    ui.next_utf8_cluster(text, at, text.len)
+}
+
+pub fn text_width(text: view str, family: FontFamily, size: f32) -> f32 {
+    let w: f32 = 0.0
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < text.len() {
+        w += advance(std.text.decode_char(text, i).c, family)
+        i = glyph_end(bytes, i)
+    }
+    w * size
+}
+
+/// One laid out line: the bytes `from..to` of the text and their width.
+@derive(Copy, Eq, Show)
+pub struct Line { pub from: u64, pub to: u64, pub w: f32 }
+
+/// Breaks `text` at newlines, and between words where a line grows past `room`.
+/// A word wider than `room` breaks between its characters.
+pub fn break_lines(text: str, family: FontFamily, size: f32, room: Option<f32>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let limit = room ?? std.f32.INFINITY
+    let from: u64 = 0
+    let w: f32 = 0.0
+    // End of the last space on this line and the width up to it, where a wrap can go.
+    let word: Option<(u64, f32)> = .None
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let next = glyph_end(bytes, i)
+        if d.c == '\n' {
+            out.push(Line { from, to: i, w })
+            from = next
+            w = 0.0
+            word = .None
+            i = next
+            continue
+        }
+        let step = advance(d.c, family) * size
+        if w + step > limit && i > from && d.c != ' ' {
+            if word is .Some((at, upto)) {
+                out.push(Line { from, to: at, w: upto })
+                from = at
+                w -= upto
+            } else {
+                out.push(Line { from, to: i, w })
+                from = i
+                w = 0.0
+            }
+            word = .None
+        }
+        w += step
+        if d.c == ' ' { word = .Some((next, w)) }
+        i = next
+    }
+    out.push(Line { from, to: text.len(), w })
+    out
+}
+
+/// The point halfway along a line, where its label sits.
+pub fn Element.path_middle(e: Element) -> Pt {
+    let line = flatten(e.path())
+    if line.is_empty() { return e.center() }
+    let half = path_length(line) / 2.0
+    for i in 1..line.len() {
+        let d = line[i - 1].dist(line[i])
+        if d >= half && d > 0.0 { return line[i - 1].lerp(line[i], half / d) }
+        half -= d
+    }
+    line[line.len() - 1]
+}
+
+pub fn path_length(line: [Pt]) -> f32 {
+    let out: f32 = 0.0
+    for i in 1..line.len() { out += line[i - 1].dist(line[i]) }
+    out
+}
+
+/// The share of a line its label may cover, and the least room a label gets in font sizes.
+priv const LABEL_SHARE: f32 = 0.7
+priv const LABEL_ROOM: f32 = 8.0
+
+/// World units kept free around the label of a line.
+pub const LABEL_GAP: f32 = 5.0
+
+/// The box around the label of a line where the line itself is not drawn.
+pub fn Element.label_gap(e: Element) -> Option<Bounds> {
+    if !e.kind.is_linear() || e.text.trim().is_empty() { return .None }
+    let b = e.text_area()
+    .Some(Bounds { x: b.x - LABEL_GAP, y: b.y, w: b.w + 2.0 * LABEL_GAP, h: b.h })
+}
+
+/// The room text has inside the element before rotation.
+pub fn Element.text_area(e: Element) -> Bounds {
+    if e.kind.is_linear() {
+        let lines = e.lines()
+        let w = widest(lines)
+        let h = e.look.font_size * LINE_HEIGHT * lines.len().to_f32()
+        let c = e.path_middle()
+        return Bounds { x: c.x - w / 2.0, y: c.y - h / 2.0, w, h }
+    }
+    let b = e.bounds()
+    let k: f32 = match e.kind {
+        .Ellipse => 0.72
+        .Diamond => 0.52
+        .Text => return b
+        _ => 1.0
+    }
+    let w = std.f32.max(b.w * k - 2.0 * TEXT_PAD, 1.0)
+    let h = std.f32.max(b.h * k - 2.0 * TEXT_PAD, 1.0)
+    let c = b.center()
+    Bounds { x: c.x - w / 2.0, y: c.y - h / 2.0, w, h }
+}
+
+pub fn Element.lines(e: Element) -> Vec<Line> {
+    let size = e.look.font_size
+    let room: Option<f32> = if e.kind is .Text {
+        if e.wrap_width > 0.0 { .Some(std.f32.max(e.wrap_width, size)) } else { .None }
+    } else if e.kind.is_linear() {
+        .Some(std.f32.max(path_length(flatten(e.path())) * LABEL_SHARE, size * LABEL_ROOM))
+    } else { .Some(std.f32.max(e.text_area().w, size)) }
+    break_lines(e.text, e.look.font_family, e.look.font_size, room)
+}
+
+priv fn widest(lines: [Line]) -> f32 {
+    let w: f32 = 0.0
+    for l in lines { w = std.f32.max(w, l.w) }
+    w
+}
+
+/// Top left of line `ix` of `count` when it is `w` wide, before rotation.
+pub fn Element.line_origin(e: Element, ix: u64, count: u64, w: f32) -> Pt {
+    let area = e.text_area()
+    let pitch = e.look.font_size * LINE_HEIGHT
+    let align: TextAlign = if e.kind.is_linear() { .Center } else { e.look.text_align }
+    let x = match align {
+        .Left => area.x
+        .Center => area.x + (area.w - w) / 2.0
+        .Right => area.right() - w
+    }
+    let spare = area.h - pitch * count.to_f32()
+    let top = area.y + spare * (match e.vertical_align { .Top => 0.0, .Middle => 0.5, .Bottom => 1.0 })
+    pt(x, top + pitch * ix.to_f32())
+}
+
+/// The box the element's text fills, before rotation.
+pub fn Element.text_block(e: Element) -> Bounds {
+    let lines = e.lines()
+    let area = e.text_area()
+    let w = widest(lines)
+    let o = e.line_origin(0, lines.len(), w)
+    Bounds { x: o.x, y: o.y, w: std.f32.min(w, area.w), h: e.look.font_size * LINE_HEIGHT * lines.len().to_f32() }
+}
+
+/// Fits the element to its text: a text element hugs it or keeps its wrap width, a shape or note
+/// grows when it is too short.
+pub fn Element.fit_text(mut e: Element) {
+    if !e.kind.has_text() || e.kind is .Frame || e.kind.is_linear() { return }
+    let lines = e.lines()
+    let need = e.look.font_size * LINE_HEIGHT * lines.len().to_f32()
+    if e.kind is .Text {
+        let w = if e.wrap_width > 0.0 { std.f32.max(e.wrap_width, e.look.font_size) } else { widest(lines) }
+        let slack = e.w - w
+        e.x += match e.look.text_align { .Left => 0.0, .Center => slack / 2.0, .Right => slack }
+        e.w = w
+        e.h = need
+        return
+    }
+    if e.text.is_empty() { return }
+    let short = need - e.text_area().h
+    if short <= 0.0 { return }
+    let k: f32 = match e.kind { .Ellipse => 0.72, .Diamond => 0.52, _ => 1.0 }
+    e.h += short / k
+}
+
+/// The byte offset in `e.text` nearest to the point `p` before rotation.
+pub fn Element.caret_at(e: Element, p: Pt) -> u64 {
+    let lines = e.lines()
+    let first = e.line_origin(0, lines.len(), 0.0)
+    let row = std.f32.floor((p.y - first.y) / (e.look.font_size * LINE_HEIGHT))
+    let ix = std.num.min(std.f32.max(row, 0.0).to_u64(), lines.len() - 1)
+    let l = lines[ix]
+    let x = e.line_origin(ix, lines.len(), l.w).x
+    let at = l.from
+    let bytes = std.bytes.of_str(e.text)
+    while at < l.to {
+        let step = advance(std.text.decode_char(e.text, at).c, e.look.font_family) * e.look.font_size
+        if p.x < x + step / 2.0 { break }
+        x += step
+        at = glyph_end(bytes, at)
+    }
+    at
+}
+
+/// The line that holds the caret at byte `at`.
+pub fn caret_line(lines: [Line], at: u64) -> u64 {
+    for i in 0..lines.len() {
+        let wrapped = i + 1 < lines.len() && lines[i + 1].from == lines[i].to
+        if at < lines[i].to || (at == lines[i].to && !wrapped) { return i }
+    }
+    lines.len() - 1
+}
+
+/// Width of the bytes `from..to` of the element's text.
+pub fn Element.width_between(e: Element, from: u64, to: u64) -> f32 {
+    text_width(e.text[from..to], e.look.font_family, e.look.font_size)
+}
+
+/// Top of the caret at byte `at`, before rotation.
+pub fn Element.caret_pos(e: Element, at: u64) -> Pt {
+    let lines = e.lines()
+    let ix = caret_line(lines, at)
+    let l = lines[ix]
+    let o = e.line_origin(ix, lines.len(), l.w)
+    pt(o.x + e.width_between(l.from, at), o.y)
+}

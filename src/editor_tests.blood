@@ -1,0 +1,417 @@
+/// Tests for editing commands and pointer gestures, below the window.
+namespace blood_draw
+
+priv const NONE: ui.Mods = ui.Mods {}
+
+priv fn blank() -> App { App { w: 1440.0, h: 900.0 } }
+
+priv fn press(mut a: App, p: Pt, mods: ui.Mods) { a.handle(.Down { x: p.x, y: p.y, button: .Left, clicks: 1, mods }) }
+
+priv fn move_to(mut a: App, p: Pt, mods: ui.Mods) { a.handle(.Move { x: p.x, y: p.y, mods }) }
+
+priv fn lift(mut a: App, p: Pt, mods: ui.Mods) { a.handle(.Up { x: p.x, y: p.y, mods }) }
+
+priv fn drag(mut a: App, from: Pt, to: Pt, mods: ui.Mods) {
+    press(mut a, from, mods)
+    for i in 1..=8 { move_to(mut a, from.lerp(to, i.to_f32() / 8.0), mods) }
+    lift(mut a, to, mods)
+}
+
+priv fn click(mut a: App, p: Pt, mods: ui.Mods) {
+    press(mut a, p, mods)
+    lift(mut a, p, mods)
+}
+
+/// Draws with `tool` from `from` to `to` and returns the new element's index.
+priv fn make(mut a: App, tool: Tool, from: Pt, to: Pt) -> u64 {
+    a.act(.Use(tool))
+    drag(mut a, from, to, NONE)
+    a.ed.doc.elements.len() - 1
+}
+
+priv fn count(a: App) -> u64 { a.ed.doc.elements.len() }
+
+test "a drag is one undo step and redo brings it back" {
+    let a = blank()
+    let i = make(mut a, .Rectangle, pt(100.0, 100.0), pt(300.0, 200.0))
+    assert a.ed.history.undo.len() == 1
+    let before = a.ed.doc.elements[i].bounds()
+    drag(mut a, pt(100.0, 125.0), pt(160.0, 165.0), NONE)
+    assert a.ed.history.undo.len() == 2
+    assert a.ed.doc.elements[i].bounds() == Bounds { x: before.x + 60.0, y: before.y + 40.0, w: 200.0, h: 100.0 }
+    a.act(.Undo)
+    assert a.ed.doc.elements[i].bounds() == before
+    a.act(.Undo)
+    assert count(a) == 0
+    a.act(.Redo)
+    a.act(.Redo)
+    assert a.ed.doc.elements[i].x == before.x + 60.0
+}
+
+test "a new change clears redo" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(300.0, 200.0))
+    a.act(.Undo)
+    let _ = make(mut a, .Ellipse, pt(100.0, 100.0), pt(300.0, 200.0))
+    assert !a.ed.redo()
+}
+
+test "after drawing, the tool goes back to Select unless it is locked" {
+    let a = blank()
+    let _ = make(mut a, .Diamond, pt(100.0, 100.0), pt(300.0, 200.0))
+    assert a.ed.tool is .Select
+    assert a.ed.selection.len() == 1
+    a.act(.ToggleToolLock)
+    let _ = make(mut a, .Diamond, pt(400.0, 100.0), pt(500.0, 200.0))
+    assert a.ed.tool is .Diamond
+}
+
+test "a click with a shape tool leaves nothing behind" {
+    let a = blank()
+    a.act(.Use(.Rectangle))
+    click(mut a, pt(200.0, 200.0), NONE)
+    assert count(a) == 0
+    assert a.ed.history.undo.is_empty()
+}
+
+test "Shift draws a square and a level arrow" {
+    let a = blank()
+    a.act(.Use(.Rectangle))
+    drag(mut a, pt(100.0, 100.0), pt(300.0, 180.0), ui.Mods { shift: true })
+    assert a.ed.doc.elements[0].w == a.ed.doc.elements[0].h
+    a.act(.Use(.Arrow))
+    drag(mut a, pt(500.0, 500.0), pt(700.0, 512.0), ui.Mods { shift: true })
+    assert a.ed.doc.elements[1].h < 0.01
+}
+
+test "group, move as one, ungroup" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    let _ = make(mut a, .Rectangle, pt(300.0, 100.0), pt(400.0, 200.0))
+    a.act(.SelectAll)
+    a.act(.Group)
+    a.act(.Dismiss)
+    assert a.ed.selection.is_empty()
+    drag(mut a, pt(100.0, 150.0), pt(100.0, 250.0), NONE)
+    assert a.ed.selection.len() == 2
+    assert a.ed.doc.elements[0].y == 200.0
+    assert a.ed.doc.elements[1].y == 200.0
+    a.act(.Ungroup)
+    a.act(.Dismiss)
+    click(mut a, pt(100.0, 250.0), NONE)
+    assert a.ed.selection.len() == 1
+}
+
+/// Pastes as the window does when the clipboard still holds the last copy.
+priv fn paste(mut a: App) {
+    a.requests.clear()
+    a.act(.Paste)
+    let .Some(r) = a.requests.try_remove(0) else { assert false; return }
+    let .Paste { at } = r else { assert false; return }
+    a.handle(.PasteOwn(at))
+}
+
+test "copy, paste, cut and duplicate" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    a.act(.Copy)
+    paste(mut a)
+    paste(mut a)
+    assert count(a) == 3
+    // Both land under the pointer, the second one a step further.
+    let at = a.world(a.pointer)
+    assert a.ed.doc.elements[1].center().dist(at) < 0.01
+    assert a.ed.doc.elements[2].center().dist(at.add(pt(PASTE_STEP, PASTE_STEP))) < 0.01
+    assert a.ed.doc.elements[1].id != a.ed.doc.elements[0].id
+    assert a.ed.selection.contains(a.ed.doc.elements[2].id)
+    a.act(.Cut)
+    assert count(a) == 2
+    paste(mut a)
+    assert count(a) == 3
+    a.act(.Duplicate)
+    assert count(a) == 4
+    a.act(.Undo)
+    assert count(a) == 3
+}
+
+test "a pasted group is a new group and copied arrows follow the copies" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    let _ = make(mut a, .Rectangle, pt(500.0, 100.0), pt(600.0, 200.0))
+    let _ = make(mut a, .Arrow, pt(150.0, 150.0), pt(550.0, 150.0))
+    a.act(.SelectAll)
+    a.act(.Group)
+    a.act(.Duplicate)
+    let e = a.ed.doc.elements[5]
+    assert e.start_binding == .Some(a.ed.doc.elements[3].id)
+    assert e.end_binding == .Some(a.ed.doc.elements[4].id)
+    assert e.group_id != a.ed.doc.elements[2].group_id
+}
+
+test "an arrow follows the shape it is bound to" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    let _ = make(mut a, .Rectangle, pt(500.0, 100.0), pt(600.0, 200.0))
+    let i = make(mut a, .Arrow, pt(195.0, 150.0), pt(505.0, 150.0))
+    assert a.ed.doc.elements[i].start_binding == .Some(a.ed.doc.elements[0].id)
+    assert a.ed.doc.elements[i].end_binding == .Some(a.ed.doc.elements[1].id)
+    a.act(.Dismiss)
+    drag(mut a, pt(600.0, 180.0), pt(600.0, 480.0), NONE)
+    assert a.ed.doc.elements[1].y == 400.0
+    let pts = a.ed.doc.elements[i].world_points()
+    let tip = pts[1]
+    assert a.ed.doc.elements[1].bounds().inflate(BIND_GAP + 1.0).contains(tip)
+    assert !a.ed.doc.elements[1].bounds().contains(tip)
+    a.ed.select_only(a.ed.doc.elements[1].id)
+    a.act(.Delete)
+    assert a.ed.doc.elements[1].end_binding.is_none()
+}
+
+test "a corner handle resizes and the top handle turns" {
+    let a = blank()
+    let i = make(mut a, .Rectangle, pt(100.0, 100.0), pt(300.0, 200.0))
+    let .Some(f) = a.ed.selection_frame() else { assert false; return }
+    let from = f.at(.SE)
+    drag(mut a, from, from.add(pt(50.0, 30.0)), NONE)
+    assert a.ed.doc.elements[i].bounds() == Bounds { x: 100.0, y: 100.0, w: 250.0, h: 130.0 }
+    let .Some(g) = a.ed.selection_frame() else { assert false; return }
+    let c = g.box.center()
+    drag(mut a, g.at(.Rotate), pt(c.x + 200.0, c.y), NONE)
+    assert (a.ed.doc.elements[i].angle - std.f32.PI / 2.0).abs() < 0.01
+    assert a.ed.history.undo.len() == 3
+}
+
+test "the middle handle of a line bends it" {
+    let a = blank()
+    let i = make(mut a, .Line, pt(100.0, 100.0), pt(300.0, 100.0))
+    drag(mut a, pt(200.0, 100.0), pt(200.0, 160.0), NONE)
+    let pts = a.ed.doc.elements[i].world_points()
+    assert pts.len() == 3
+    assert pts[1] == pt(200.0, 160.0)
+}
+
+test "a marquee selects and the eraser removes in one step" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    let _ = make(mut a, .Rectangle, pt(300.0, 100.0), pt(400.0, 200.0))
+    a.act(.Dismiss)
+    drag(mut a, pt(50.0, 50.0), pt(450.0, 250.0), NONE)
+    assert a.ed.selection.len() == 2
+    a.act(.Use(.Eraser))
+    drag(mut a, pt(50.0, 150.0), pt(450.0, 150.0), NONE)
+    assert count(a) == 0
+    a.act(.Undo)
+    assert count(a) == 2
+    assert !a.ed.doc.elements[0].erasing
+}
+
+test "a click inside a selection picks what is under it" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    let _ = make(mut a, .Rectangle, pt(300.0, 100.0), pt(400.0, 200.0))
+    a.act(.SelectAll)
+    click(mut a, pt(100.0, 125.0), NONE)
+    assert a.ed.selection.len() == 1
+    a.act(.SelectAll)
+    click(mut a, pt(250.0, 150.0), NONE)
+    assert a.ed.selection.is_empty()
+    assert a.ed.history.undo.len() == 2
+}
+
+test "Alt and drag leaves the original and a plain Alt click adds nothing" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    click(mut a, pt(100.0, 125.0), ui.Mods { opt: true })
+    assert count(a) == 1
+    drag(mut a, pt(100.0, 125.0), pt(400.0, 125.0), ui.Mods { opt: true })
+    assert count(a) == 2
+    assert a.ed.doc.elements[0].x == 100.0
+    assert a.ed.doc.elements[1].x == 400.0
+}
+
+test "locked elements do not move and cannot be picked" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    a.act(.ToggleLock)
+    a.act(.Dismiss)
+    drag(mut a, pt(100.0, 150.0), pt(400.0, 150.0), NONE)
+    assert a.ed.doc.elements[0].x == 100.0
+    a.handle(.Down { x: 100.0, y: 150.0, button: .Right, clicks: 1, mods: NONE })
+    assert a.overlay is .Context { .. }
+    a.act(.ToggleLock)
+    assert !a.ed.doc.elements[0].locked
+}
+
+test "a frame carries what is inside it" {
+    let a = blank()
+    let _ = make(mut a, .Frame, pt(100.0, 100.0), pt(600.0, 500.0))
+    let _ = make(mut a, .Rectangle, pt(200.0, 200.0), pt(300.0, 300.0))
+    a.act(.Dismiss)
+    drag(mut a, pt(100.0, 400.0), pt(150.0, 400.0), NONE)
+    assert a.ed.doc.elements[0].x == 150.0
+    assert a.ed.doc.elements[1].x == 250.0
+}
+
+test "snapping puts edges on the grid and Ctrl turns it off" {
+    let a = blank()
+    a.act(.ToggleSnap)
+    let _ = make(mut a, .Rectangle, pt(103.0, 98.0), pt(207.0, 211.0))
+    assert a.ed.doc.elements[0].bounds() == Bounds { x: 100.0, y: 100.0, w: 100.0, h: 120.0 }
+    drag(mut a, pt(100.0, 150.0), pt(107.0, 150.0), ui.Mods { cmd: true })
+    assert a.ed.doc.elements[0].x == 107.0
+}
+
+test "smart guides pull a dragged shape into line" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    let _ = make(mut a, .Rectangle, pt(400.0, 300.0), pt(500.0, 400.0))
+    press(mut a, pt(400.0, 325.0), NONE)
+    move_to(mut a, pt(400.0, 128.0), NONE)
+    assert a.ed.doc.elements[1].y == 100.0
+    assert !a.guides.is_empty()
+    lift(mut a, pt(400.0, 128.0), NONE)
+    assert a.guides.is_empty()
+}
+
+test "layer order and alignment" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    let _ = make(mut a, .Rectangle, pt(300.0, 140.0), pt(400.0, 240.0))
+    let first = a.ed.doc.elements[0].id
+    a.ed.select_only(first)
+    a.act(.Order(.Front))
+    assert a.ed.doc.elements[1].id == first
+    a.act(.Order(.Backward))
+    assert a.ed.doc.elements[0].id == first
+    a.act(.SelectAll)
+    a.act(.Align(.Top))
+    assert a.ed.doc.elements[0].y == 100.0
+    assert a.ed.doc.elements[1].y == 100.0
+}
+
+test "the look applies to the selection and to the next element" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    a.act(.Set(.Stroke(0xE03131)))
+    a.act(.Set(.Fill(.Some(0xFFC9C9))))
+    assert a.ed.doc.elements[0].look.stroke_color == 0xE03131
+    let _ = make(mut a, .Ellipse, pt(300.0, 100.0), pt(400.0, 200.0))
+    assert a.ed.doc.elements[1].look.fill_color == .Some(0xFFC9C9)
+}
+
+test "a slider drag is one undo step and typing around it stays undoable" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    for i in 0..6 { a.handle(.Opacity { to: 1.0 - i.to_f32() / 10.0, done: i == 5 }) }
+    assert a.ed.doc.elements[0].look.opacity == 0.5
+    assert a.ed.history.undo.len() == 2
+    a.act(.EditText)
+    a.handle(.Type("ab"))
+    a.handle(.Opacity { to: 0.8, done: true })
+    a.handle(.Type("c"))
+    a.act(.Dismiss)
+    assert a.ed.doc.elements[0].text == "abc"
+    a.act(.Undo)
+    assert a.ed.doc.elements[0].text == ""
+    assert a.ed.doc.elements[0].look.opacity == 0.5
+}
+
+test "an empty text goes away and Escape keeps typed text" {
+    let a = blank()
+    a.act(.Use(.Text))
+    click(mut a, pt(300.0, 300.0), NONE)
+    assert a.edit.is_some()
+    a.handle(.EditKey { key: .Escape, mods: NONE })
+    assert count(a) == 0
+    assert a.ed.history.undo.is_empty()
+    a.act(.Use(.Text))
+    click(mut a, pt(300.0, 300.0), NONE)
+    a.handle(.Type("Hello"))
+    a.handle(.EditKey { key: .Enter, mods: NONE })
+    a.handle(.Type("there"))
+    let h = a.ed.doc.elements[0].h
+    a.handle(.EditKey { key: .Escape, mods: NONE })
+    assert a.ed.doc.elements[0].text == "Hello\nthere"
+    assert h == 2.0 * FONT_M * LINE_HEIGHT
+}
+
+test "a new note opens for typing and its text can be pasted" {
+    let a = blank()
+    a.act(.Use(.StickyNote))
+    click(mut a, pt(400.0, 400.0), NONE)
+    assert a.edit.is_some()
+    assert a.ed.doc.elements[0].w == NOTE_SIZE
+    a.handle(.EditKey { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } })
+    assert a.requests == [Request.PasteText]
+    a.handle(.PasteText { text: "from elsewhere", at: Pt {} })
+    a.act(.Dismiss)
+    assert a.ed.doc.elements[0].text == "from elsewhere"
+    assert a.ed.history.undo.len() == 1
+}
+
+test "the wheel pans, zooms to the pointer and scrolls sideways with Shift" {
+    let a = blank()
+    a.handle(.Wheel { x: 500.0, y: 400.0, dx: 0.0, dy: 30.0, mods: NONE })
+    assert a.ed.cam.y == 30.0
+    a.handle(.Wheel { x: 500.0, y: 400.0, dx: 0.0, dy: 30.0, mods: ui.Mods { shift: true } })
+    assert a.ed.cam.x == 30.0
+    let under = a.world(pt(500.0, 400.0))
+    a.handle(.Wheel { x: 500.0, y: 400.0, dx: 0.0, dy: -40.0, mods: ui.Mods { cmd: true } })
+    assert a.ed.cam.zoom > 1.0
+    assert a.world(pt(500.0, 400.0)).dist(under) < 0.01
+}
+
+test "Space, the middle button and the Hand tool pan" {
+    let a = blank()
+    a.handle(.Space { down: true })
+    drag(mut a, pt(300.0, 300.0), pt(200.0, 260.0), NONE)
+    assert a.ed.cam.x == 100.0
+    assert a.ed.cam.y == 40.0
+    a.handle(.Down { x: 300.0, y: 300.0, button: .Middle, clicks: 1, mods: NONE })
+    move_to(mut a, pt(250.0, 300.0), NONE)
+    lift(mut a, pt(250.0, 300.0), NONE)
+    assert a.ed.cam.x == 150.0
+    a.act(.Use(.Hand))
+    drag(mut a, pt(300.0, 300.0), pt(310.0, 300.0), NONE)
+    assert a.ed.cam.x == 140.0
+    assert count(a) == 0
+}
+
+test "Find walks through the matches" {
+    let a = blank()
+    a.ed.doc = demo_doc()
+    a.act(.OpenFind)
+    a.handle(.Query("o"))
+    let n = a.matches().len()
+    assert n > 2
+    assert a.ed.selection.contains(a.matches()[0])
+    a.handle(.Pick { by: -1 })
+    assert a.pick == n - 1
+    a.handle(.RunPick)
+    assert a.pick == 0
+}
+
+test "every shortcut belongs to one command and every command can be found" {
+    let seen: Vec<Chord> = []
+    for c in commands() {
+        for k in c.chords {
+            assert !seen.contains(k)
+            seen.push(k)
+        }
+        assert search_commands(c.label).any({ f => f.action == c.action })
+    }
+}
+
+test "file commands ask the window and reset can be undone" {
+    let a = blank()
+    let _ = make(mut a, .Rectangle, pt(100.0, 100.0), pt(200.0, 200.0))
+    a.act(.Save)
+    assert a.requests == [Request.Ask(.SaveAs)]
+    a.act(.AskReset)
+    assert count(a) == 1
+    assert a.overlay is .Unsaved(.Reset)
+    a.act(.GoWithoutSaving)
+    assert count(a) == 0
+    a.act(.Undo)
+    assert count(a) == 1
+}

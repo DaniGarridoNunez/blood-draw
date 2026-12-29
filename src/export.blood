@@ -1,0 +1,365 @@
+/// What an export holds and how large it is, and the SVG writer. `export_png.blood` draws pixels.
+namespace blood_draw
+
+@derive(Copy, Eq, Show)
+pub enum ExportFormat { Png, Svg }
+
+@derive(Copy, Eq, Show)
+pub struct ExportSpec {
+    pub format: ExportFormat = .Png
+    /// PNG pixels per board unit: 1, 2 or 3.
+    pub scale: u32 = 2
+    pub selection_only: bool = false
+    /// Paints the canvas background. Without it the picture is transparent.
+    pub paper: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExportEdit { Format(ExportFormat), Scale(u32), SelectionOnly(bool), Paper(bool) }
+
+pub fn ExportSpec.set(mut s: ExportSpec, edit: ExportEdit) {
+    match edit {
+        .Format(f) => s.format = f
+        .Scale(k) => s.scale = std.num.clamp(k, 1, 3)
+        .SelectionOnly(on) => s.selection_only = on
+        .Paper(on) => s.paper = on
+    }
+}
+
+/// Board units left free around the content.
+pub const EXPORT_MARGIN: f32 = 24.0
+/// The largest picture that is written, in pixels. It is also what other image readers accept.
+pub const MAX_EXPORT_PIXELS: f64 = 64000000.0
+
+/// The part of the board an export shows and its size in pixels. A drawing too large for the
+/// asked scale gets the largest one that fits.
+@derive(Copy, Eq, Show)
+pub struct Sheet { pub area: Bounds, pub scale: f32, pub w: u32, pub h: u32 }
+
+/// The elements an export shows.
+pub fn App.export_doc(a: App) -> Doc {
+    if !a.export.selection_only || a.ed.selection.is_empty() { return a.ed.doc.clone() }
+    Doc { elements: a.ed.selected() }
+}
+
+/// The box around everything `e` paints, with its stroke, heads and shadow.
+priv fn Element.painted_bounds(e: Element) -> Bounds {
+    let line = e.look.stroke_width.px() / 2.0 + 3.0 * e.look.roughness.amount()
+    match e.kind {
+        .Frame => e.bounds().union(e.title_bounds(1.0)).inflate(1.0)
+        .StickyNote => e.outer_bounds().inflate(12.0)
+        .Text => e.bounds()
+        .Image => e.outer_bounds().inflate(if e.image_border { line } else { 0.0 })
+        .Arrow | .Line => e.outer_bounds().inflate(line + head_size(e.look.stroke_width.px(), std.f32.INFINITY) * 0.5)
+        _ => e.outer_bounds().inflate(line)
+    }
+}
+
+/// `.None` when there is nothing to show.
+pub fn sheet_of(doc: Doc, scale: f32) -> Option<Sheet> {
+    let all: Option<Bounds> = .None
+    for e in doc.elements {
+        let own = e.painted_bounds()
+        all = .Some(match all { .Some(b) => b.union(own), .None => own })
+    }
+    let .Some(found) = all else { return .None }
+    let b = found.inflate(EXPORT_MARGIN)
+    // Whole units keep strokes on the same pixels in every export.
+    let x = std.f32.floor(b.x)
+    let y = std.f32.floor(b.y)
+    let area = Bounds { x, y, w: std.f32.ceil(b.right()) - x, h: std.f32.ceil(b.bottom()) - y }
+    let units = area.w.to_f64() * area.h.to_f64()
+    let k = std.f64.min(scale.to_f64(), std.f64.sqrt(MAX_EXPORT_PIXELS / units))
+    let w = std.f64.max(std.f64.floor(area.w.to_f64() * k + 0.001), 1.0)
+    let h = std.f64.max(std.f64.floor(area.h.to_f64() * k + 0.001), 1.0)
+    if w > 65535.0 || h > 65535.0 {
+        let less = 65535.0 / std.f64.max(w, h)
+        return .Some(Sheet { area, scale: (k * less).to_f32(), w: std.f64.max(w * less, 1.0).to_u32(), h: std.f64.max(h * less, 1.0).to_u32() })
+    }
+    .Some(Sheet { area, scale: k.to_f32(), w: w.to_u32(), h: h.to_u32() })
+}
+
+/// The sheet of the export as it is set up now. SVG has one unit per board unit.
+pub fn App.sheet(a: App) -> Option<Sheet> {
+    let doc = a.export_doc()
+    sheet_of(doc, if a.export.format is .Svg { 1.0 } else { a.export.scale.to_f32() })
+}
+
+// SVG -----------------------------------------------------------------------
+
+/// Two decimals are a hundredth of a unit, finer than any screen shows.
+priv fn push_num(mut out: str, v: f32) {
+    let hundredths = std.f64.round(v.to_f64() * 100.0).to_i64()
+    if hundredths < 0 { out.push("-") }
+    let n = hundredths.abs().to_u64()
+    out.push_u64(n / 100)
+    let rest = n % 100
+    if rest == 0 { return }
+    out.push(".")
+    if rest < 10 { out.push("0") }
+    out.push_u64(if rest % 10 == 0 { rest / 10 } else { rest })
+}
+
+priv fn number_text(v: f32) -> str {
+    let out = ""
+    push_num(mut out, v)
+    out
+}
+
+priv fn push_pt(mut out: str, p: Pt) {
+    push_num(mut out, p.x)
+    out.push(" ")
+    push_num(mut out, p.y)
+}
+
+/// Text as XML shows it. Characters that XML forbids become spaces.
+pub fn push_xml(mut out: str, text: str) {
+    for c in text.chars() {
+        let u: u32 = c
+        match u {
+            '&' => out.push("&amp;")
+            '<' => out.push("&lt;")
+            '>' => out.push("&gt;")
+            '"' => out.push("&quot;")
+            _ => if (u < 32 && u != 9) || u == 0xFFFE || u == 0xFFFF { out.push(" ") } else { out.push_char(c) }
+        }
+    }
+}
+
+priv fn hex_color(i: Ink) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for c in [i.r, i.g, i.b] {
+        for d in [c.to_u64() >> 4, c.to_u64() & 15] { out.push(digits[d..d + 1]) }
+    }
+    out
+}
+
+/// Path data. Pieces that continue each other share one line, so their joint is smooth.
+priv fn path_data(segs: [Seg]) -> str {
+    let out = ""
+    let pen: Option<Pt> = .None
+    for s in segs {
+        if pen != .Some(s.a) {
+            out.push("M")
+            push_pt(mut out, s.a)
+        }
+        if s.curved {
+            out.push("Q")
+            push_pt(mut out, s.c)
+            out.push(" ")
+        } else { out.push("L") }
+        push_pt(mut out, s.b)
+        pen = .Some(s.b)
+    }
+    out
+}
+
+/// Everything outside the shapes: `fill`, `stroke` and the like come in as ready attributes.
+priv fn push_path(mut out: str, segs: [Seg], attrs: str) {
+    if segs.is_empty() { return }
+    out.push("<path d=\"${path_data(segs)}\" $attrs/>")
+}
+
+priv fn font_names(f: FontFamily) -> str {
+    match f {
+        .Hand => "'Patrick Hand', 'Comic Sans MS', cursive"
+        .Normal => "Inter, 'Helvetica Neue', Arial, sans-serif"
+        .Code => "'JetBrains Mono NL', 'JetBrains Mono', Menlo, Consolas, monospace"
+    }
+}
+
+/// The fonts of the app by family, as `font_bytes` numbers them.
+priv fn font_ix(f: FontFamily) -> u64 { match f { .Hand => 0, .Normal => 1, .Code => 4 } }
+
+/// Where text of one unit has its baseline, below the middle of its line. The values are half of
+/// ascent less descent, as the font files give them, so every browser puts text at the same height.
+priv fn baseline_drop(f: FontFamily) -> f32 { match f { .Hand => 0.365, .Normal => 0.3638, .Code => 0.36 } }
+
+/// The characters each family draws.
+priv fn used_chars(doc: Doc, family: FontFamily) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for e in doc.elements {
+        let own = if e.kind is .Frame { FontFamily.Normal } else { e.look.font_family }
+        if own != family || e.look.opacity <= 0.0 { continue }
+        let text = if e.kind is .Frame { e.frame_title() } else { e.text.clone() }
+        for c in text.chars() {
+            let u: u32 = c
+            if u >= 32 { let _ = out.insert(u) }
+        }
+    }
+    out
+}
+
+/// Carries the used letters of the used fonts, so the text looks the same on a computer that does
+/// not have them.
+priv fn push_fonts(mut out: str, doc: Doc) {
+    let faces = ""
+    for (family, name) in [(FontFamily.Hand, "Patrick Hand"), (FontFamily.Normal, "Inter"), (FontFamily.Code, "JetBrains Mono NL")] {
+        let chars = used_chars(doc, family)
+        if chars.is_empty() { continue }
+        let .Some(whole) = font_bytes(font_ix(family)) else { continue }
+        let .Some(part) = subset_font(whole, chars) else { continue }
+        faces.push("@font-face{font-family:'$name';src:url(data:font/ttf;base64,")
+        push_base64(mut faces, part)
+        faces.push(") format('truetype');}")
+    }
+    if !faces.is_empty() { out.push("<defs><style>$faces</style></defs>\n") }
+}
+
+/// The drawing as an SVG file, or none when there is nothing to show.
+pub fn export_svg(mut a: App) -> Option<str> {
+    let doc = a.export_doc()
+    let .Some(sheet) = sheet_of(doc, 1.0) else { return .None }
+    let b = sheet.area
+    let shown = doc.asset_ids()
+    let theme = a.ed.prefs.theme
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${number_text(b.w)}\" height=\"${number_text(b.h)}\" viewBox=\"${number_text(b.x)} ${number_text(b.y)} ${number_text(b.w)} ${number_text(b.h)}\">\n"
+    if doc.elements.any({ e => e.kind is .StickyNote }) {
+        out.push("<defs><filter id=\"note\" x=\"-20%\" y=\"-20%\" width=\"140%\" height=\"150%\"><feDropShadow dx=\"0\" dy=\"4\" stdDeviation=\"5\" flood-opacity=\"0.18\"/></filter></defs>\n")
+    }
+    push_fonts(mut out, doc)
+    // Each file is written once, however often the drawing shows it.
+    for id in [x.id for x in a.assets.assets if shown.contains(x.id)] { a.assets.push_symbol(mut out, id) }
+    if a.export.paper {
+        let paper = hex_color(a.ed.prefs.bg.ink(theme))
+        out.push("<rect x=\"${number_text(b.x)}\" y=\"${number_text(b.y)}\" width=\"${number_text(b.w)}\" height=\"${number_text(b.h)}\" fill=\"$paper\"/>\n")
+    }
+    for e in doc.elements { push_element(mut out, a.assets, e, theme) }
+    out.push("</svg>\n")
+    .Some(out)
+}
+
+priv fn push_element(mut out: str, assets: AssetStore, e: Element, theme: Theme) {
+    if e.look.opacity <= 0.0 { return }
+    let ink = hex_color(Ink.themed(e.look.stroke_color, theme))
+    let width = e.look.stroke_width.px()
+    // The group fades as a whole, so overlapping strokes do not show through each other.
+    out.push(if e.look.opacity < 1.0 { "<g opacity=\"${number_text(e.look.opacity)}\">" } else { "<g>" })
+    let c = e.center()
+    match e.kind {
+        .Frame => {
+            push_path(mut out, e.path(), "fill=\"none\" stroke=\"${hex_color(frame_line(theme))}\" stroke-width=\"1.25\"")
+            let at = e.title_bounds(1.0)
+            push_line(mut out, e.frame_title(), .None, pt(at.x, at.center().y), FRAME_TITLE_PT, .Normal, .Left, hex_color(frame_title_ink(theme)))
+        }
+        .StickyNote => {
+            let fill = hex_color(Ink.note(e.look.fill_color ?? STICKY_FILL, theme))
+            out.push("<rect x=\"${number_text(e.x)}\" y=\"${number_text(e.y)}\" width=\"${number_text(e.w)}\" height=\"${number_text(e.h)}\" rx=\"3\" fill=\"$fill\" filter=\"url(#note)\"${rotation(e)}/>")
+        }
+        .Image => push_image(mut out, assets, e, ink, width)
+        .Text => ()
+        _ => {
+            if e.takes_fill() && e.look.fill_color is .Some(rgb) {
+                let fill = hex_color(Ink.themed(rgb, theme))
+                if e.look.fill_style is .Solid {
+                    let turned = [s.rotate(c, e.angle) for s in e.path()]
+                    push_path(mut out, turned, "fill=\"$fill\"")
+                } else {
+                    push_path(mut out, e.hatching(hatch_gap(e.look.stroke_width)), "fill=\"none\" stroke=\"$fill\" stroke-width=\"${number_text(width / 2.0)}\" stroke-linecap=\"round\"")
+                }
+            }
+            let sketch = e.sketch()
+            let dash = match e.look.stroke_style {
+                .Solid => ""
+                .Dashed => " stroke-dasharray=\"${number_text(6.0 + width * 2.0)} ${number_text(4.0 + width * 2.0)}\""
+                .Dotted => " stroke-dasharray=\"0 ${number_text(3.0 + width * 2.0)}\""
+            }
+            let thick = if e.look.stroke_style is .Dotted { width * 1.2 } else { width }
+            let cap = if e.look.stroke_style is .Dashed { "butt" } else { "round" }
+            push_path(mut out, sketch.outline, "fill=\"none\" stroke=\"$ink\" stroke-width=\"${number_text(thick)}\" stroke-linecap=\"$cap\" stroke-linejoin=\"round\"$dash")
+            for t in sketch.solids { push_path(mut out, [Seg.line(t[0], t[1]), Seg.line(t[1], t[2]), Seg.line(t[2], t[0])], "fill=\"$ink\"") }
+            push_path(mut out, sketch.heads, "fill=\"none\" stroke=\"$ink\" stroke-width=\"${number_text(width)}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"")
+            for p in sketch.dots { out.push("<circle cx=\"${number_text(p.x)}\" cy=\"${number_text(p.y)}\" r=\"${number_text(width + 2.5)}\" fill=\"$ink\"/>") }
+        }
+    }
+    if !(e.kind is .Frame) && !e.text.is_empty() { push_text(mut out, e, hex_color(Ink.themed(e.text_rgb(), theme))) }
+    out.push("</g>\n")
+}
+
+priv fn rotation(e: Element) -> str {
+    if e.angle == 0.0 { return "" }
+    let c = e.center()
+    " transform=\"rotate(${number_text(e.angle * 180.0 / std.f32.PI)} ${number_text(c.x)} ${number_text(c.y)})\""
+}
+
+/// Labels stay upright on a turned shape, as on the board.
+priv fn push_text(mut out: str, e: Element, ink: str) {
+    let lines = e.lines()
+    let align = if e.kind.is_linear() { TextAlign.Center } else { e.look.text_align }
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if l.to <= l.from { continue }
+        // Anchored where the text is aligned, so another font still lines up.
+        let o = e.line_origin(i, lines.len(), l.w)
+        let x = o.x + (match align { .Left => 0.0, .Center => l.w / 2.0, .Right => l.w })
+        push_line(mut out, e.text[l.from..l.to].clone(), .Some(l.w), pt(x, o.y + e.look.font_size * LINE_HEIGHT / 2.0), e.look.font_size, e.look.font_family, align, ink)
+    }
+}
+
+/// Whether the width of every character of `text` is known and not a guess.
+priv fn is_measured(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if u < ADVANCE_FIRST || (u - ADVANCE_FIRST).to_u64() >= ADVANCE_COUNT { return false }
+    }
+    true
+}
+
+/// One line of text around its middle height. `width` is what the board measured for it. A reader
+/// that ignores the fonts in the file squeezes its own font into that width.
+priv fn push_line(mut out: str, text: str, width: Option<f32>, at: Pt, size: f32, family: FontFamily, align: TextAlign, ink: str) {
+    let anchor = match align { .Left => "start", .Center => "middle", .Right => "end" }
+    let fixed = match width { .Some(w) if w > 0.0 && is_measured(text) => " textLength=\"${number_text(w)}\" lengthAdjust=\"spacingAndGlyphs\"", _ => "" }
+    out.push("<text x=\"${number_text(at.x)}\" y=\"${number_text(at.y + size * baseline_drop(family))}\"$fixed font-family=\"${font_names(family)}\" font-size=\"${number_text(size)}\" text-anchor=\"$anchor\" fill=\"$ink\" xml:space=\"preserve\">")
+    push_xml(mut out, text)
+    out.push("</text>")
+}
+
+priv fn push_image(mut out: str, assets: AssetStore, e: Element, ink: str, width: f32) {
+    let r = e.image_radius()
+    let box = "x=\"${number_text(e.x)}\" y=\"${number_text(e.y)}\" width=\"${number_text(e.w)}\" height=\"${number_text(e.h)}\""
+    out.push("<g${rotation(e)}>")
+    let known = match e.image_asset_id { .Some(id) => assets.get(id).is_some(), .None => false }
+    if !known { out.push("<rect $box rx=\"${number_text(r)}\" fill=\"#ededf2\"/>") } else if e.image_asset_id is .Some(id) {
+        // The whole picture is laid out so that its shown part fills the box, which cuts off the rest.
+        let part = e.crop ?? Crop {}
+        let (w, h) = (e.w / std.f32.max(part.w, 0.0001), e.h / std.f32.max(part.h, 0.0001))
+        let whole = "x=\"${number_text(e.x - part.x * w)}\" y=\"${number_text(e.y - part.y * h)}\" width=\"${number_text(w)}\" height=\"${number_text(h)}\""
+        let clipped = r > 0.0 || e.crop.is_some()
+        if clipped { out.push("<clipPath id=\"clip-${e.id}\"><rect $box rx=\"${number_text(r)}\"/></clipPath><g clip-path=\"url(#clip-${e.id})\">") }
+        out.push("<use href=\"#image-$id\" $whole")
+        if e.flip_h || e.flip_v {
+            let c = e.center()
+            out.push(" transform=\"translate(${number_text(if e.flip_h { 2.0 * c.x } else { 0.0 })} ${number_text(if e.flip_v { 2.0 * c.y } else { 0.0 })}) scale(${if e.flip_h { "-1" } else { "1" }} ${if e.flip_v { "-1" } else { "1" }})\"")
+        }
+        out.push("/>")
+        if clipped { out.push("</g>") }
+    }
+    if e.image_border { push_path(mut out, e.path(), "fill=\"none\" stroke=\"$ink\" stroke-width=\"${number_text(width)}\"") }
+    out.push("</g>")
+}
+
+/// An image that `<use>` can show at any size.
+priv fn AssetStore.push_symbol(mut s: AssetStore, mut out: str, id: u64) {
+    let .Some(a) = s.get(id) else { return }
+    let size = "width=\"${a.w}\" height=\"${a.h}\""
+    out.push("<defs><symbol id=\"image-$id\" viewBox=\"0 0 ${a.w} ${a.h}\" preserveAspectRatio=\"none\"><image $size preserveAspectRatio=\"none\" href=\"")
+    s.push_data_uri(mut out, id)
+    out.push("\"/></symbol></defs>\n")
+}
+
+/// The image as a `data:` address: the original bytes when browsers can show the format, else the
+/// display bitmap as a PNG.
+priv fn AssetStore.push_data_uri(mut s: AssetStore, mut out: str, id: u64) {
+    let .Some(a) = s.get(id) else { return }
+    if a.format is .Png | .Jpeg | .Gif | .Webp | .Bmp {
+        out.push("data:${a.format.mime()};base64,")
+        push_base64(mut out, a.bytes)
+        return
+    }
+    let .Some(m) = s.display(id) else { return }
+    let .Some(png) = (try image.png_encode(m)).ok() else { return }
+    out.push("data:image/png;base64,")
+    push_base64(mut out, png)
+}

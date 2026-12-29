@@ -1,0 +1,211 @@
+/// Tests for hit-testing, handles, resizing, snapping and arrow geometry.
+namespace blood_draw
+
+priv fn near(a: Pt, b: Pt, within: f32) -> bool { a.dist(b) <= within }
+
+priv fn solid(kind: ElementKind, x: f32, y: f32, w: f32, h: f32) -> Element {
+    Element { kind, x, y, w, h, look: Look { fill_color: .Some(0xFFC9C9), edges: .Sharp } }
+}
+
+priv fn hollow(kind: ElementKind, x: f32, y: f32, w: f32, h: f32) -> Element {
+    Element { kind, x, y, w, h, look: Look { edges: .Sharp } }
+}
+
+test "a hollow shape is hit on its outline and not inside" {
+    let e = hollow(.Rectangle, 0.0, 0.0, 200.0, 100.0)
+    assert e.hit(pt(0.0, 50.0), 1.0)
+    assert e.hit(pt(100.0, 104.0), 1.0)
+    assert !e.hit(pt(100.0, 50.0), 1.0)
+    assert !e.hit(pt(230.0, 50.0), 1.0)
+}
+
+test "a filled shape is hit inside" {
+    assert solid(.Rectangle, 0.0, 0.0, 200.0, 100.0).hit(pt(100.0, 50.0), 1.0)
+}
+
+test "the reach of a hit stays the same on screen at every zoom" {
+    let e = hollow(.Rectangle, 0.0, 0.0, 200.0, 100.0)
+    assert e.hit(pt(-6.0, 50.0), 1.0)
+    assert !e.hit(pt(-6.0, 50.0), 4.0)
+    assert e.hit(pt(-30.0, 50.0), 0.2)
+}
+
+test "a diamond and an ellipse are not hit in the corners of their box" {
+    for kind in [ElementKind.Diamond, ElementKind.Ellipse] {
+        let e = solid(kind, 0.0, 0.0, 200.0, 200.0)
+        assert e.hit(pt(100.0, 100.0), 1.0)
+        assert e.hit(pt(100.0, 2.0), 1.0)
+        assert !e.hit(pt(8.0, 8.0), 1.0)
+        assert !e.hit(pt(192.0, 192.0), 1.0)
+    }
+}
+
+test "a rotated shape is hit where it is drawn" {
+    // A 200 by 20 bar turned a quarter stands upright around (100, 10).
+    let e = solid(.Rectangle, 0.0, 0.0, 200.0, 20.0)
+    e.angle = std.f32.PI / 2.0
+    assert e.hit(pt(100.0, 100.0), 1.0)
+    assert e.hit(pt(100.0, -80.0), 1.0)
+    assert !e.hit(pt(10.0, 10.0), 1.0)
+    let b = e.outer_bounds()
+    assert (b.w - 20.0).abs() < 0.01
+    assert (b.h - 200.0).abs() < 0.01
+}
+
+test "an arrow is hit along its line and not in the rest of its box" {
+    let e = Element { kind: .Arrow }
+    e.set_world_points([pt(0.0, 0.0), pt(200.0, 200.0)])
+    assert e.hit(pt(100.0, 100.0), 1.0)
+    assert e.hit(pt(103.0, 98.0), 1.0)
+    assert !e.hit(pt(180.0, 20.0), 1.0)
+}
+
+test "a freehand stroke is hit along its path" {
+    let e = Element { kind: .Freedraw }
+    e.set_world_points([pt(0.0, 0.0), pt(50.0, 80.0), pt(100.0, 0.0), pt(150.0, 80.0)])
+    assert e.hit(pt(50.0, 40.0), 1.0) || e.hit(pt(50.0, 60.0), 1.0)
+    assert !e.hit(pt(50.0, 5.0), 1.0)
+    assert !e.hit(pt(100.0, 75.0), 1.0)
+}
+
+test "the top-most element wins and locked ones are skipped" {
+    let d = Doc {}
+    let low = d.add(solid(.Rectangle, 0.0, 0.0, 100.0, 100.0))
+    let high = d.add(solid(.Rectangle, 50.0, 50.0, 100.0, 100.0))
+    assert d.hit(pt(75.0, 75.0), 1.0, false) == .Some(high)
+    assert d.hit(pt(25.0, 25.0), 1.0, false) == .Some(low)
+    d.elements[1].locked = true
+    assert d.hit(pt(75.0, 75.0), 1.0, false) == .Some(low)
+    assert d.hit(pt(75.0, 75.0), 1.0, true) == .Some(high)
+    assert d.hit(pt(500.0, 500.0), 1.0, true).is_none()
+}
+
+test "a double-click finds the inside of a hollow shape" {
+    let d = Doc {}
+    let id = d.add(hollow(.Ellipse, 0.0, 0.0, 200.0, 100.0))
+    assert d.hit(pt(100.0, 50.0), 1.0, false).is_none()
+    assert d.container_at(pt(100.0, 50.0), 1.0) == .Some(id)
+}
+
+test "a marquee takes what it encloses or crosses" {
+    let e = hollow(.Rectangle, 0.0, 0.0, 100.0, 100.0)
+    assert e.in_marquee(Bounds { x: -10.0, y: -10.0, w: 200.0, h: 200.0 })
+    assert e.in_marquee(Bounds { x: -10.0, y: 40.0, w: 30.0, h: 10.0 })
+    assert !e.in_marquee(Bounds { x: 30.0, y: 30.0, w: 20.0, h: 20.0 })
+    let line = Element { kind: .Line }
+    line.set_world_points([pt(0.0, 0.0), pt(100.0, 100.0)])
+    assert line.in_marquee(Bounds { x: 40.0, y: 40.0, w: 20.0, h: 20.0 })
+    assert !line.in_marquee(Bounds { x: 60.0, y: 0.0, w: 30.0, h: 30.0 })
+}
+
+test "every handle of a turned frame is found where it is drawn" {
+    let f = SelectionFrame { box: Bounds { x: 100.0, y: 100.0, w: 200.0, h: 120.0 }, angle: 0.6 }
+    for i in 0..8 {
+        let h = BOX_HANDLES[i]
+        assert f.handle_at(f.at(h)) == .Some(h)
+    }
+    assert f.handle_at(f.at(.Rotate)) == .Some(.Rotate)
+    assert f.handle_at(f.box.center()).is_none()
+}
+
+test "resizing keeps the opposite corner in place, also when turned" {
+    let b = Bounds { x: 0.0, y: 0.0, w: 100.0, h: 60.0 }
+    assert resize_bounds(b, 0.0, .SE, pt(150.0, 90.0), false) == Bounds { x: 0.0, y: 0.0, w: 150.0, h: 90.0 }
+    let angle: f32 = 0.5
+    let fixed = pt(0.0, 0.0).rotate(b.center(), angle)
+    let to = pt(140.0, 80.0).rotate(b.center(), angle)
+    let r = resize_bounds(b, angle, .SE, to, false)
+    assert near(pt(r.x, r.y).rotate(r.center(), angle), fixed, 0.01)
+    assert (r.w - 140.0).abs() < 0.01
+    assert (r.h - 80.0).abs() < 0.01
+}
+
+test "resizing with a kept aspect keeps the ratio and never turns the box inside out" {
+    let b = Bounds { x: 0.0, y: 0.0, w: 100.0, h: 50.0 }
+    let r = resize_bounds(b, 0.0, .SE, pt(300.0, 60.0), true)
+    assert (r.w / r.h - 2.0).abs() < 0.001
+    let small = resize_bounds(b, 0.0, .E, pt(-500.0, 0.0), false)
+    assert small.w > 0.0
+    assert small.x == 0.0
+}
+
+test "shift makes squares and 15 degree lines" {
+    assert constrain_square(pt(0.0, 0.0), pt(-80.0, 30.0)) == pt(-80.0, 80.0)
+    let to = constrain_angle(pt(0.0, 0.0), pt(100.0, 8.0))
+    assert to.y.abs() < 0.001
+    assert (snap_angle(0.9) - 3.0 * ANGLE_STEP).abs() < 0.001
+}
+
+test "the grid also rounds negative positions" {
+    assert snap_to_grid(pt(-31.0, 9.0)) == pt(-40.0, 0.0)
+}
+
+test "smart guides line up edges within reach only" {
+    let other = Bounds { x: 300.0, y: 100.0, w: 100.0, h: 100.0 }
+    let fit = align_to(Bounds { x: 100.0, y: 104.0, w: 50.0, h: 100.0 }, [other], 6.0)
+    assert fit.dy == -4.0
+    assert fit.dx == 0.0
+    assert !fit.guides.is_empty()
+    let far = align_to(Bounds { x: 100.0, y: 130.0, w: 50.0, h: 90.0 }, [other], 6.0)
+    assert far.guides.is_empty()
+}
+
+test "a bound arrow ends just outside each shape" {
+    let d = Doc {}
+    let a = d.add(solid(.Rectangle, 0.0, 0.0, 100.0, 100.0))
+    let b = d.add(solid(.Ellipse, 300.0, 0.0, 100.0, 100.0))
+    let arrow = d.add(Element { kind: .Arrow, points: [Pt {}, pt(1.0, 1.0)], start_binding: .Some(a), end_binding: .Some(b) })
+    d.refresh_bindings()
+    let .Some(i) = d.index_of(arrow) else { assert false; return }
+    let pts = d.elements[i].world_points()
+    assert near(pts[0], pt(100.0 + BIND_GAP, 50.0), 1.0)
+    assert near(pts[1], pt(300.0 - BIND_GAP, 50.0), 1.0)
+}
+
+test "an arrow end attaches to the shape under it but not to itself" {
+    let d = Doc {}
+    let id = d.add(hollow(.Rectangle, 0.0, 0.0, 100.0, 100.0))
+    assert d.bind_target(pt(50.0, 50.0), 0) == .Some(id)
+    assert d.bind_target(pt(104.0, 50.0), 0) == .Some(id)
+    assert d.bind_target(pt(130.0, 50.0), 0).is_none()
+    assert d.bind_target(pt(50.0, 50.0), id).is_none()
+}
+
+test "simplify drops points on a straight run and keeps the corner" {
+    let pts: Vec<Pt> = []
+    for i in 0..50 { pts.push(pt(i.to_f32(), 0.0)) }
+    for i in 1..50 { pts.push(pt(49.0, i.to_f32())) }
+    assert simplify(pts, 0.5) == [pt(0.0, 0.0), pt(49.0, 0.0), pt(49.0, 49.0)]
+}
+
+test "zooming keeps the point under the pointer and stays in range" {
+    let cam = Camera { x: -50.0, y: 20.0, zoom: 1.3 }
+    let at = pt(400.0, 300.0)
+    let before = cam.to_world(at)
+    cam.zoom_to(5.0, at)
+    assert near(cam.to_world(at), before, 0.01)
+    cam.zoom_to(900.0, at)
+    assert cam.zoom == ZOOM_MAX
+    cam.zoom_to(0.0001, at)
+    assert cam.zoom == ZOOM_MIN
+}
+
+test "a bound line without two points is left as it is" {
+    for points in [0u64, 1] {
+        let d = Doc {}
+        let box = d.add(solid(.Rectangle, 0.0, 0.0, 100.0, 100.0))
+        let e = Element { kind: .Arrow, start_binding: .Some(box), end_binding: .Some(box) }
+        for _ in 0..points { e.points.push(Pt {}) }
+        let _ = d.add(e)
+        let before = d.elements[1].clone()
+        d.refresh_bindings()
+        assert d.elements[1] == before
+    }
+}
+
+test "a smooth path does not swing past two points in one place" {
+    let path = through_curve([pt(0.0, 0.0), pt(100.0, 0.0), pt(100.0, 0.0)])
+    // Every piece still has two curves, which the bend handles count on.
+    assert path.len() == 4
+    for p in flatten(path) { assert p.x >= 0.0 && p.x <= 100.0 }
+}

@@ -1,0 +1,316 @@
+/// Every command of the app in one table. The key bindings, the command palette, the menus and
+/// the shortcuts window all read it, so they cannot disagree.
+namespace blood_draw
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Use(Tool)
+    ToggleToolLock
+    MoveInspector
+    Undo
+    Redo
+    Cut
+    Copy
+    Paste
+    Duplicate
+    Delete
+    SelectAll
+    Group
+    Ungroup
+    ToggleLock
+    Order(ZMove)
+    Align(Align)
+    /// Equal gaps between three or more elements.
+    Distribute(Axis)
+    CopyStyle
+    PasteStyle
+    Set(LookEdit)
+    /// Opens the palette and the hex field for one color.
+    OpenColor(ColorSlot)
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    ZoomFit
+    ZoomSelection
+    ToggleGrid
+    ToggleSnap
+    ToggleGuides
+    ToggleMinimap
+    ToggleZen
+    UseTheme(Theme)
+    ToggleTheme
+    Background(u64)
+    OpenMenu
+    OpenPalette
+    OpenFind
+    OpenShortcuts
+    New
+    AskReset
+    Quit
+    /// The answers to `Overlay.Unsaved`: save and go on, or go on without saving.
+    SaveAndGo
+    GoWithoutSaving
+    /// The answer to `Overlay.Replace`.
+    ReplaceFile
+    /// The answers to `Overlay.Restore`.
+    RestoreWork
+    DropWork
+    Dismiss
+    EditText
+    Nudge { dx: f32, dy: f32 }
+    OpenFile
+    Save
+    SaveAs
+    InsertImage
+    /// These two open the export window with their format chosen.
+    ExportPng
+    ExportSvg
+    SetExport(ExportEdit)
+    RunExport
+    CopyPng
+    ReplaceImage
+    ResetImage
+    ToggleImageBorder
+    Flip(Axis)
+    RotateQuarter
+}
+
+/// A key with the modifiers it needs.
+@derive(Copy, Eq, Show)
+pub struct Chord { pub key: ui.KeyIn, pub mods: ui.Mods = ui.Mods {} }
+
+@derive(Copy, Eq, Show)
+pub enum Section { Tools, Edit, Arrange, View, File, Help }
+
+pub fn Section.title(s: Section) -> str {
+    match s {
+        .Tools => "Tools"
+        .Edit => "Edit"
+        .Arrange => "Arrange"
+        .View => "View"
+        .File => "File"
+        .Help => "Help"
+    }
+}
+
+pub struct Command {
+    pub action: Action
+    pub label: str
+    pub section: Section
+    /// The first one is the one shown.
+    pub chords: Vec<Chord> = []
+}
+
+pub fn letter(ch: u8) -> Chord { Chord { key: .Char { ch: ch.to_u32() } } }
+
+priv fn plain(key: ui.KeyIn) -> Chord { Chord { key } }
+
+priv fn cmd(ch: u8) -> Chord { Chord { key: .Char { ch: ch.to_u32() }, mods: ui.Mods { cmd: true } } }
+
+priv fn cmd_shift(ch: u8) -> Chord { Chord { key: .Char { ch: ch.to_u32() }, mods: ui.Mods { cmd: true, shift: true } } }
+
+priv fn cmd_opt(ch: u8) -> Chord { Chord { key: .Char { ch: ch.to_u32() }, mods: ui.Mods { cmd: true, opt: true } } }
+
+/// The key that hides and shows the panels.
+pub fn zen_chord() -> Chord { Chord { key: .Char { ch: 'z' }, mods: ui.Mods { opt: true } } }
+
+priv fn shifted(ch: u8) -> Chord { Chord { key: .Char { ch: ch.to_u32() }, mods: ui.Mods { shift: true } } }
+
+priv fn row(action: Action, label: str, section: Section, move chords: Vec<Chord>) -> Command {
+    Command { action, label: label.clone(), section, chords }
+}
+
+/// The toolbar order. The dock adds the tool lock after the last tool.
+pub const TOOLBAR: [Tool; 13] = [
+    Tool.Hand, Tool.Select, Tool.Rectangle, Tool.Diamond, Tool.Ellipse, Tool.Arrow, Tool.Line,
+    Tool.Freedraw, Tool.Text, Tool.StickyNote, Tool.Image, Tool.Eraser, Tool.Frame,
+]
+
+pub fn Tool.letter(t: Tool) -> u8 {
+    match t {
+        .Hand => 'h'
+        .Select => 'v'
+        .Rectangle => 'r'
+        .Diamond => 'd'
+        .Ellipse => 'o'
+        .Arrow => 'a'
+        .Line => 'l'
+        .Freedraw => 'p'
+        .Text => 't'
+        .StickyNote => 'n'
+        .Image => 'i'
+        .Eraser => 'e'
+        .Frame => 'f'
+    }
+}
+
+/// The number key of a tool, as in Excalidraw.
+pub fn Tool.digit(t: Tool) -> Option<u8> {
+    match t {
+        .Select => .Some('1')
+        .Rectangle => .Some('2')
+        .Diamond => .Some('3')
+        .Ellipse => .Some('4')
+        .Arrow => .Some('5')
+        .Line => .Some('6')
+        .Freedraw => .Some('7')
+        .Text => .Some('8')
+        .Image => .Some('9')
+        .Eraser => .Some('0')
+        .Hand | .StickyNote | .Frame => .None
+    }
+}
+
+pub fn Tool.label(t: Tool) -> str {
+    match t {
+        .Hand => "Hand"
+        .Select => "Select"
+        .Rectangle => "Rectangle"
+        .Diamond => "Diamond"
+        .Ellipse => "Ellipse"
+        .Arrow => "Arrow"
+        .Line => "Line"
+        .Freedraw => "Draw"
+        .Text => "Text"
+        .StickyNote => "Sticky note"
+        .Image => "Image"
+        .Eraser => "Eraser"
+        .Frame => "Frame"
+    }
+}
+
+pub fn commands() -> Vec<Command> {
+    let out: Vec<Command> = []
+    for i in 0..TOOLBAR.len() {
+        let t = TOOLBAR[i]
+        let keys: Vec<Chord> = [letter(t.letter())]
+        if t.digit() is .Some(d) { keys.push(letter(d)) }
+        out.push(row(.Use(t), t.label(), .Tools, keys))
+    }
+    out.push(row(.ToggleToolLock, "Keep tool active", .Tools, [letter('q')]))
+    out.push(row(.Undo, "Undo", .Edit, [cmd('z')]))
+    out.push(row(.Redo, "Redo", .Edit, [cmd_shift('z'), cmd('y')]))
+    out.push(row(.Cut, "Cut", .Edit, [cmd('x')]))
+    out.push(row(.Copy, "Copy", .Edit, [cmd('c')]))
+    out.push(row(.Paste, "Paste", .Edit, [cmd('v')]))
+    out.push(row(.Duplicate, "Duplicate", .Edit, [cmd('d')]))
+    out.push(row(.Delete, "Delete", .Edit, [plain(.Delete), plain(.Backspace)]))
+    out.push(row(.SelectAll, "Select all", .Edit, [cmd('a')]))
+    out.push(row(.EditText, "Edit text", .Edit, [plain(.Enter)]))
+    out.push(row(.CopyStyle, "Copy style", .Edit, [cmd_opt('c')]))
+    out.push(row(.PasteStyle, "Paste style", .Edit, [cmd_opt('v')]))
+    out.push(row(.Group, "Group", .Arrange, [cmd('g')]))
+    out.push(row(.Ungroup, "Ungroup", .Arrange, [cmd_shift('g')]))
+    out.push(row(.ToggleLock, "Lock or unlock", .Arrange, [cmd_shift('l')]))
+    out.push(row(.Order(.Front), "Bring to front", .Arrange, [cmd_shift(']'), cmd_shift('}')]))
+    out.push(row(.Order(.Forward), "Bring forward", .Arrange, [cmd(']')]))
+    out.push(row(.Order(.Backward), "Send backward", .Arrange, [cmd('[')]))
+    out.push(row(.Order(.Back), "Send to back", .Arrange, [cmd_shift('['), cmd_shift('{')]))
+    out.push(row(.Align(.Left), "Align left", .Arrange, []))
+    out.push(row(.Align(.Center), "Align center", .Arrange, []))
+    out.push(row(.Align(.Right), "Align right", .Arrange, []))
+    out.push(row(.Align(.Top), "Align top", .Arrange, []))
+    out.push(row(.Align(.Middle), "Align middle", .Arrange, []))
+    out.push(row(.Align(.Bottom), "Align bottom", .Arrange, []))
+    out.push(row(.Distribute(.Horizontal), "Distribute horizontally", .Arrange, []))
+    out.push(row(.Distribute(.Vertical), "Distribute vertically", .Arrange, []))
+    out.push(row(.ReplaceImage, "Replace image", .Arrange, []))
+    out.push(row(.ResetImage, "Reset image to 1:1", .Arrange, []))
+    out.push(row(.Flip(.Horizontal), "Flip image horizontally", .Arrange, []))
+    out.push(row(.Flip(.Vertical), "Flip image vertically", .Arrange, []))
+    out.push(row(.RotateQuarter, "Rotate image 90°", .Arrange, []))
+    out.push(row(.ToggleImageBorder, "Frame border on image", .Arrange, []))
+    out.push(row(.ZoomIn, "Zoom in", .View, [cmd('='), cmd('+'), cmd_shift('+')]))
+    out.push(row(.ZoomOut, "Zoom out", .View, [cmd('-')]))
+    out.push(row(.ZoomReset, "Zoom to 100%", .View, [cmd('0')]))
+    out.push(row(.ZoomFit, "Zoom to fit", .View, [shifted('1'), shifted('!'), letter('!')]))
+    out.push(row(.ZoomSelection, "Zoom to selection", .View, [shifted('2'), shifted('@'), shifted('"'), letter('@'), letter('"')]))
+    out.push(row(.ToggleGrid, "Show grid", .View, [letter('g')]))
+    out.push(row(.ToggleSnap, "Snap to grid", .View, [letter('s')]))
+    out.push(row(.ToggleGuides, "Smart guides", .View, [letter('u')]))
+    out.push(row(.ToggleMinimap, "Minimap", .View, [letter('m')]))
+    out.push(row(.ToggleZen, "Zen mode", .View, [zen_chord()]))
+    out.push(row(.ToggleTheme, "Switch light or dark theme", .View, [shifted('D'), shifted('d')]))
+    out.push(row(.MoveInspector, "Move inspector to opposite side", .View, []))
+    out.push(row(.OpenMenu, "Main menu", .View, []))
+    out.push(row(.OpenColor(.Stroke), "Stroke color", .Edit, []))
+    out.push(row(.OpenColor(.Fill), "Fill color", .Edit, []))
+    out.push(row(.New, "New", .File, [cmd('n')]))
+    out.push(row(.OpenFile, "Open", .File, [cmd('o')]))
+    out.push(row(.Save, "Save", .File, [cmd('s')]))
+    out.push(row(.SaveAs, "Save as", .File, [cmd_shift('s')]))
+    out.push(row(.InsertImage, "Insert image", .File, [cmd_shift('i')]))
+    out.push(row(.ExportPng, "Export as PNG", .File, [cmd_shift('e')]))
+    out.push(row(.ExportSvg, "Export as SVG", .File, []))
+    out.push(row(.CopyPng, "Copy as PNG", .File, []))
+    out.push(row(.AskReset, "Reset canvas", .File, []))
+    out.push(row(.Quit, "Quit", .File, [cmd('q')]))
+    out.push(row(.OpenPalette, "Command palette", .Help, [cmd('k'), cmd('/')]))
+    out.push(row(.OpenFind, "Find on canvas", .Help, [cmd('f')]))
+    out.push(row(.OpenShortcuts, "Keyboard shortcuts", .Help, [shifted('?'), letter('?')]))
+    out
+}
+
+/// Keys that act on the board but have no place in the palette.
+pub fn board_keys() -> Vec<(Chord, Action)> {
+    let out: Vec<(Chord, Action)> = [(plain(.Escape), .Dismiss)]
+    let arrows: [(ui.KeyIn, f32, f32); 4] = [(.Left, -1.0, 0.0), (.Right, 1.0, 0.0), (.Up, 0.0, -1.0), (.Down, 0.0, 1.0)]
+    for i in 0..4 {
+        let (key, dx, dy) = arrows[i]
+        out.push((plain(key), .Nudge { dx, dy }))
+        out.push((Chord { key, mods: ui.Mods { shift: true } }, .Nudge { dx: dx * 10.0, dy: dy * 10.0 }))
+    }
+    out
+}
+
+/// How a chord is written in menus: `⌘⇧Z` on a Mac and `Ctrl+Shift+Z` elsewhere.
+pub fn Chord.label(c: Chord, mac: bool) -> str {
+    let out = ""
+    if c.mods.cmd { out.push(if mac { "⌘" } else { "Ctrl+" }) }
+    if c.mods.opt { out.push(if mac { "⌥" } else { "Alt+" }) }
+    let ch: u32 = match c.key { .Char { ch } => ch, _ => 0 }
+    // A shifted sign already says so.
+    if c.mods.shift && ch != '?' { out.push(if mac { "⇧" } else { "Shift+" }) }
+    match c.key {
+        .Char { ch } => out.push(std.text.from_scalar(if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }))
+        .Delete => out.push(if mac { "⌫" } else { "Del" })
+        .Backspace => out.push(if mac { "⌫" } else { "Backspace" })
+        .Enter => out.push("Enter")
+        .Escape => out.push("Esc")
+        _ => ()
+    }
+    out
+}
+
+/// The key shown for a command, and for a tool its letter and its number.
+pub fn Command.hint(c: Command, mac: bool) -> str {
+    if c.chords.is_empty() { return "" }
+    if c.action is .Use(_) { return std.text.join([k.label(mac) for k in c.chords], " / ") }
+    c.chords[0].label(mac)
+}
+
+/// `label` followed by the key of `action` in brackets, as a tooltip shows it.
+pub fn with_hint(label: str, action: Action, mac: bool) -> str {
+    let hint = hint_of(action, mac)
+    if hint.is_empty() { label.clone() } else { "$label ($hint)" }
+}
+
+pub fn hint_of(action: Action, mac: bool) -> str {
+    for c in commands() { if c.action == action { return c.hint(mac) } }
+    ""
+}
+
+/// The commands whose name contains every word of `query`, in table order.
+pub fn search_commands(query: str) -> Vec<Command> {
+    let words = query.trim().split(" ")
+    let out: Vec<Command> = []
+    for c in move commands() {
+        let hay = std.text.lower(c.label)
+        let section = c.section.title()
+        hay.push(" ${std.text.lower(section)}")
+        let all = true
+        for w in words { if !hay.contains(std.text.lower(w)) { all = false } }
+        if all { out.push(c) }
+    }
+    out
+}

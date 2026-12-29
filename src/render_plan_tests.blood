@@ -1,0 +1,187 @@
+/// Tests for culling, batching and paint order.
+namespace blood_draw
+
+priv const VIEW: Viewport = Viewport { w: 1440.0, h: 900.0 }
+
+/// The index of the first layer that paints `rgb` as a stroke.
+priv fn layer_of(p: RenderPlan, rgb: u32) -> Option<u64> {
+    for i in 0..p.layers.len() {
+        if p.layers[i] is .Vector(b) && b.strokes.any({ s => s.ink == Ink.rgb(rgb) }) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_limits(p: RenderPlan) {
+    for l in p.layers {
+        if l is .Vector(b) {
+            assert b.strokes.len() <= MAX_STROKES
+            assert b.tris.len() <= MAX_TRIS
+        }
+    }
+}
+
+test "more strokes than one canvas holds are split and none is dropped" {
+    let d = Doc {}
+    let e = Element { kind: .Freedraw }
+    e.set_world_points([pt(20.0 + (i % 100).to_f32() * 12.0, 100.0 + (i % 7).to_f32() * 60.0) for i in 0..1000])
+    let _ = d.add(e)
+    let want = d.elements[0].sketch().outline.len()
+    assert want > 300
+    let p = plan_scene(d, VIEW)
+    assert strokes(p) == want
+    assert p.layers.len() == (want + MAX_STROKES - 1) / MAX_STROKES
+    check_limits(p)
+}
+
+test "many shapes keep every stroke within the limits" {
+    let d = Doc {}
+    let want: u64 = 0
+    for i in 0..400 {
+        let e = Element { kind: .Rectangle, x: (i % 25).to_f32() * 55.0 + 10.0, y: (i / 25).to_f32() * 52.0 + 10.0, w: 40.0, h: 36.0 }
+        let id = d.add(e)
+        if d.index_of(id) is .Some(ix) { want += d.elements[ix].sketch().outline.len() }
+    }
+    let p = plan_scene(d, VIEW)
+    assert p.visible == 400
+    assert strokes(p) == want
+    assert p.layers.len() <= want / MAX_STROKES + 2
+    check_limits(p)
+}
+
+test "solid fills keep every triangle within the limit" {
+    let d = Doc {}
+    for i in 0..30 {
+        let _ = d.add(Element { kind: .Ellipse, x: 10.0 + (i % 10).to_f32() * 130.0, y: 10.0 + (i / 10).to_f32() * 130.0, w: 100.0, h: 100.0, look: Look { fill_color: .Some(0xB2F2BB), fill_style: .Solid } })
+    }
+    let one = plan_scene(Doc { elements: [d.elements[0].clone()] }, VIEW)
+    let p = plan_scene(d, VIEW)
+    assert triangles(one) > 0
+    assert triangles(p) == 30 * triangles(one)
+    check_limits(p)
+}
+
+priv fn strokes(p: RenderPlan) -> u64 {
+    let n: u64 = 0
+    for l in p.layers { if l is .Vector(b) { n += b.strokes.len() } }
+    n
+}
+
+priv fn triangles(p: RenderPlan) -> u64 {
+    let n: u64 = 0
+    for l in p.layers { if l is .Vector(b) { n += b.tris.len() } }
+    n
+}
+
+test "elements outside the window are culled" {
+    let d = Doc {}
+    let _ = d.add(Element { kind: .Rectangle, x: 100.0, y: 100.0, w: 50.0, h: 50.0 })
+    let _ = d.add(Element { kind: .Rectangle, x: 5000.0, y: 100.0, w: 50.0, h: 50.0 })
+    let _ = d.add(Element { kind: .StickyNote, x: -900.0, y: -900.0, w: 180.0, h: 180.0 })
+    let p = plan_scene(d, VIEW)
+    assert p.visible == 1
+    assert p.culled == 2
+}
+
+test "an element partly left of and above the window keeps its negative position" {
+    let d = Doc {}
+    let _ = d.add(Element { kind: .StickyNote, x: -60.0, y: -40.0, w: 180.0, h: 180.0, text: "" })
+    let p = plan_scene(d, VIEW)
+    assert p.layers.len() == 1
+    let .Sticky(s) = p.layers[0] else { assert false; return }
+    assert s.notes[0].at == Bounds { x: -60.0, y: -40.0, w: 180.0, h: 180.0 }
+}
+
+test "what is on top paints later, whatever kind it is" {
+    let d = Doc {}
+    let _ = d.add(Element { kind: .Rectangle, x: 100.0, y: 100.0, w: 200.0, h: 200.0, look: Look { stroke_color: 0xE03131 } })
+    let _ = d.add(Element { kind: .StickyNote, x: 120.0, y: 120.0, w: 150.0, h: 150.0, text: "over" })
+    let _ = d.add(Element { kind: .Rectangle, x: 140.0, y: 90.0, w: 60.0, h: 60.0, look: Look { stroke_color: 0x1971C2 } })
+    let p = plan_scene(d, VIEW)
+    let .Some(low) = layer_of(p, 0xE03131) else { assert false; return }
+    let .Some(high) = layer_of(p, 0x1971C2) else { assert false; return }
+    let note = p.layers.len()
+    let text = p.layers.len()
+    for i in 0..p.layers.len() {
+        if p.layers[i] is .Sticky(_) { note = i }
+        if p.layers[i] is .Text(_) { text = i }
+    }
+    assert low < note
+    assert note < text
+    assert note < high
+}
+
+test "elements that do not overlap share a layer" {
+    let d = Doc {}
+    for i in 0..20 { let _ = d.add(Element { kind: .StickyNote, x: (i % 5).to_f32() * 250.0, y: (i / 5).to_f32() * 210.0, w: 180.0, h: 180.0, text: "note" }) }
+    assert plan_scene(d, VIEW).layers.len() == 2
+}
+
+test "eraser targets fade" {
+    let d = Doc {}
+    let _ = d.add(Element { kind: .Line, erasing: true, points: [Pt {}, pt(100.0, 100.0)], w: 100.0, h: 100.0 })
+    let p = plan_scene(d, VIEW)
+    let .Vector(b) = p.layers[0] else { assert false; return }
+    for s in b.strokes { assert s.ink.a < 0.3 }
+}
+
+test "the grid follows the camera and stays small at every zoom" {
+    for zoom in [0.1f32, 0.37, 1.0, 4.4, 20.0] {
+        let g = plan_grid(Viewport { cam: Camera { x: -13.0, y: 7.0, zoom }, ..VIEW })
+        assert !g.strokes.is_empty()
+        assert g.strokes.len() <= 60
+        assert g.strokes[0].dash_period >= 16.0
+        assert g.strokes[0].dash_period <= 48.0
+    }
+}
+
+test "the overview shows the window and one block per element" {
+    let d = demo_doc()
+    let m = plan_minimap(d, Viewport { cam: Camera { zoom: 2.0 }, ..VIEW }, MINIMAP_W, MINIMAP_H)
+    let n: u64 = 0
+    for b in m.blocks { n += b.strokes.len() }
+    assert n == d.elements.len()
+    let whole = Bounds { w: MINIMAP_W, h: MINIMAP_H }
+    assert whole.encloses(m.window)
+    let corner = m.cam.to_world(pt(m.window.x, m.window.y))
+    assert corner.dist(Pt {}) < 0.5
+}
+
+test "the sample board fits the draw limits in both themes and at every zoom" {
+    let d = demo_doc()
+    for theme in [Theme.Light, Theme.Dark] {
+        for zoom in [0.1f32, 1.0, 3.0, 20.0] {
+            let p = plan_scene(d, Viewport { cam: Camera { zoom }, theme, ..VIEW })
+            check_limits(p)
+            assert p.layers.len() < MAX_LAYERS
+        }
+    }
+}
+
+test "a fan of triangles is joined along its inner edges only" {
+    for kind in [ElementKind.Ellipse, .Rectangle] {
+        let d = Doc {}
+        let _ = d.add(Element { kind, x: 100.0, y: 100.0, w: 200.0, h: 120.0, look: Look { fill_color: .Some(0xA5D8FF), fill_style: .Solid, edges: .Round } })
+        let fan: Vec<Tri> = []
+        for l in plan_scene(d, VIEW).layers { if l is .Vector(b) { for t in b.tris { fan.push(t) } } }
+        assert fan.len() > 8
+        // Without the marks the Mac softens every inner edge, which shows as thin rays.
+        for i in 0..fan.len() {
+            assert fan[i].joined_ab == (i > 0)
+            assert fan[i].joined_ca == (i + 1 < fan.len())
+            if i > 0 { assert fan[i].b == fan[i - 1].c && fan[i].a == fan[0].a }
+        }
+    }
+}
+
+test "a fill without an area draws nothing" {
+    let ink = Ink.rgb(0x1971C2)
+    let m = Marks {}
+    m.add_solid(Element { kind: .Text }, Camera {}, ink)
+    for points in [0u64, 1, 2] {
+        let e = Element { kind: .Line, look: Look { edges: .Sharp } }
+        for i in 0..points { e.points.push(pt(10.0 * i.to_f32(), 0.0)) }
+        m.add_solid(e, Camera {}, ink)
+        m.add_loop([], e.points, ink)
+    }
+    assert m.tris.is_empty() && m.strokes.is_empty()
+}

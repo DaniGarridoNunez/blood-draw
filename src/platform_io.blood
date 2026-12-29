@@ -1,0 +1,209 @@
+/// The system's own file dialogs and image clipboard. On a Mac both come from AppKit. On Linux
+/// they come from zenity or kdialog and from wl-paste or xclip when those are installed. Every
+/// function can answer that the system has nothing to offer, and the app then uses its own.
+namespace blood_draw
+
+/// What a file dialog is opened for.
+@derive(Copy, Eq, Show)
+pub enum FileJob { Open, SaveAs, InsertImage, ReplaceImage, ExportPng, ExportSvg }
+
+pub fn FileJob.saves(j: FileJob) -> bool { j is .SaveAs | .ExportPng | .ExportSvg }
+
+pub fn FileJob.title(j: FileJob) -> str {
+    match j {
+        .Open => "Open drawing"
+        .SaveAs => "Save drawing"
+        .InsertImage => "Insert image"
+        .ReplaceImage => "Replace image"
+        .ExportPng => "Export as PNG"
+        .ExportSvg => "Export as SVG"
+    }
+}
+
+/// The word on the button that finishes the dialog.
+pub fn FileJob.verb(j: FileJob) -> str {
+    match j { .Open => "Open", .SaveAs => "Save", .InsertImage => "Insert", .ReplaceImage => "Replace", .ExportPng | .ExportSvg => "Export" }
+}
+
+/// The ending a saved file gets, without its dot.
+pub fn FileJob.extension(j: FileJob) -> str { match j { .ExportPng => "png", .ExportSvg => "svg", _ => "bdraw" } }
+
+pub const IMAGE_EXTENSIONS: [str; 10] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "tga", "qoi"]
+pub const BOARD_EXTENSIONS: [str; 2] = ["bdraw", "excalidraw"]
+
+pub fn FileJob.extensions(j: FileJob) -> Vec<str> {
+    if j is .InsertImage | .ReplaceImage { return [IMAGE_EXTENSIONS[i].clone() for i in 0..IMAGE_EXTENSIONS.len()] }
+    if j is .Open { return [BOARD_EXTENSIONS[0].clone(), BOARD_EXTENSIONS[1].clone()] }
+    [j.extension()]
+}
+
+pub fn has_extension(name: str, among: [str]) -> bool {
+    let low = std.text.lower(name)
+    for x in among { if low.ends_with(".$x") { return true } }
+    false
+}
+
+@derive(Eq, Show)
+pub enum Picked {
+    /// One path, or several images.
+    Paths(Vec<str>)
+    Cancelled
+    /// No dialog could be shown.
+    Unavailable
+}
+
+/// Whether this machine has a screen that a dialog program can use.
+priv fn linux_desktop() -> bool needs { std.sys.Env } {
+    std.os.target() is .Linux && (set_var("WAYLAND_DISPLAY") || set_var("DISPLAY"))
+}
+
+priv fn set_var(name: str) -> bool needs { std.sys.Env } { match std.sys.Env.var(name) { .Some(v) => !v.is_empty(), .None => false } }
+
+/// Asks for a file with the Mac dialog, which returns when the user is done.
+pub fn ask_mac(job: FileJob, folder: str, name: str) -> Picked needs { ui.desktop.Host } {
+    let got: Option<Vec<str>> = try {
+        if job.saves() {
+            let path = ui.desktop.Host.save_file(ui.desktop.SaveFileOptions {
+                title: .Some(job.title()), prompt: .Some(job.verb()), directory: folder_option(folder)
+                default_name: .Some(name.clone()), allowed_extensions: job.extensions()
+            })?
+            match path { .Some(p) => .Some([p]), .None => .None }
+        } else {
+            ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
+                title: .Some(job.title()), prompt: .Some(job.verb()), directory: folder_option(folder)
+                allowed_extensions: job.extensions(), allows_multiple: job is .InsertImage
+            })?
+        }
+    } catch {
+        ui.desktop.Error.Unsupported => return .Unavailable
+        ui.desktop.Error.InvalidUrl { .. } => return .Unavailable
+        ui.desktop.Error.InvalidInput { .. } => return .Unavailable
+        ui.desktop.Error.Failed { .. } => return .Unavailable
+    }
+    match move got { .Some(list) if !list.is_empty() => .Paths(list), _ => .Cancelled }
+}
+
+priv fn folder_option(folder: str) -> Option<str> { if folder.is_empty() { .None } else { .Some(folder.clone()) } }
+
+/// The command line of the desktop's dialog program, or none when there is no screen or program.
+pub fn dialog_command(job: FileJob, folder: str, name: str) -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
+    if !linux_desktop() { return .None }
+    let start = std.path.join(folder, if job.saves() { name } else { "" })
+    if !job.saves() && !start.ends_with("/") { start.push("/") }
+    let globs = std.text.join([("*.$x") for x in job.extensions()], " ")
+    if std.sys.which("zenity", .BinaryOnly) is .Some(program) {
+        let c = std.sys.command(program)
+        c.args = ["--file-selection", "--title=${job.title()}", "--filename=$start", "--file-filter=${job.verb()} ($globs) | $globs"]
+        if job.saves() {
+            c.args.push("--save")
+            c.args.push("--confirm-overwrite")
+        }
+        // A path can hold every character but a line break, so that parts several of them.
+        if job is .InsertImage {
+            c.args.push("--multiple")
+            c.args.push("--separator=\n")
+        }
+        return .Some(c)
+    }
+    if std.sys.which("kdialog", .BinaryOnly) is .Some(program) {
+        let c = std.sys.command(program)
+        c.args = ["--title", job.title(), if job.saves() { "--getsavefilename" } else { "--getopenfilename" }, start, "$globs|${job.verb()}"]
+        if job is .InsertImage { for x in ["--multiple", "--separate-output"] { c.args.push(x.clone()) } }
+        return .Some(c)
+    }
+    .None
+}
+
+/// Starts a dialog program without waiting for it, so the window keeps drawing behind it.
+pub fn start_dialog(c: std.sys.Command) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    (try std.sys.spawn_io(c, how)).ok()
+}
+
+/// Reads the answer of a dialog program that has ended.
+pub fn finish_dialog(move child: std.sys.IoChild) -> Picked needs { std.sys.Process } {
+    let .Some(out) = (try child.close()).ok() else { return .Unavailable }
+    dialog_answer(out.status, out.stdout, out.stderr)
+}
+
+/// 0 is a choice and 1 is Cancel, unless the program says that it found no display.
+pub fn dialog_answer(status: std.sys.Exit, out: str, err: str) -> Picked {
+    let code: u8 = match status { .Code { code } => code, _ => 255 }
+    if code == 0 {
+        let paths: Vec<str> = [x.clone() for x in out.replace("\r", "").split("\n") if !x.is_empty()]
+        return if paths.is_empty() { .Cancelled } else { .Paths(paths) }
+    }
+    if code == 1 && !std.text.lower(err).contains("display") { .Cancelled } else { .Unavailable }
+}
+
+// Clipboard -----------------------------------------------------------------
+
+/// Clipboard programs that hang, for example without a compositor, are given up after this.
+priv const CLIPBOARD_WAIT_NS: u64 = 3000000000
+
+/// An image from the clipboard: a copied file, or the pixels themselves as a PNG.
+@derive(Eq, Show)
+pub enum ClipImage { File(str), Png(Vec<u8>), None }
+
+pub fn clipboard_image() -> ClipImage needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .Linux) {
+        for path in (try ui.desktop.Host.clipboard_read_files()).ok() ?? [] { if has_extension(path, IMAGE_EXTENSIONS) { return .File(path.clone()) } }
+        return match (try ui.desktop.Host.clipboard_read_png()).ok() ?? .None { .Some(png) => .Png(png), .None => .None }
+    }
+    if read_clipboard("text/uri-list") is .Some(raw) {
+        for path in uri_paths(std.text.from_utf8(raw) ?? "") { if has_extension(path, IMAGE_EXTENSIONS) { return .File(path.clone()) } }
+    }
+    match read_clipboard("image/png") { .Some(png) => .Png(png), .None => .None }
+}
+
+/// The local paths in a `text/uri-list`.
+pub fn uri_paths(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in list.replace("\r", "\n").split("\n") {
+        if !line.starts_with("file://") { continue }
+        // A host name may stand between the slashes.
+        let rest = line[7..line.len()].clone()
+        let from = rest.find("/") ?? continue
+        let path = ""
+        std.enc.push_percent_decode_lossy(mut path, rest[from..rest.len()])
+        out.push(path)
+    }
+    out
+}
+
+priv fn read_clipboard(mime: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let c = if set_var("WAYLAND_DISPLAY") && std.sys.which("wl-paste", .BinaryOnly) is .Some(program) {
+        let c = std.sys.command(program)
+        c.args = ["--no-newline", "--type", mime.clone()]
+        c
+    } else if set_var("DISPLAY") && std.sys.which("xclip", .BinaryOnly) is .Some(program) {
+        let c = std.sys.command(program)
+        c.args = ["-selection", "clipboard", "-t", mime.clone(), "-o"]
+        c
+    } else { return .None }
+    c.timeout_ns = CLIPBOARD_WAIT_NS
+    let .Some(out) = (try std.sys.run_bytes(c, MAX_IMAGE_BYTES + 1)).ok() else { return .None }
+    if !(out.status is .Code { code: 0 }) || out.truncated || out.timed_out || out.stdout.is_empty() { return .None }
+    .Some(out.stdout)
+}
+
+/// Puts a PNG on the clipboard. Returns whether something took it.
+pub fn clipboard_put_png(png: [u8]) -> bool needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .Linux) { return (try ui.desktop.Host.clipboard_write_png(png)).ok().is_some() }
+    let c = if set_var("WAYLAND_DISPLAY") && std.sys.which("wl-copy", .BinaryOnly) is .Some(program) {
+        let c = std.sys.command(program)
+        c.args = ["--type", "image/png"]
+        c
+    } else if set_var("DISPLAY") && std.sys.which("xclip", .BinaryOnly) is .Some(program) {
+        let c = std.sys.command(program)
+        c.args = ["-selection", "clipboard", "-t", "image/png", "-i"]
+        c
+    } else { return false }
+    // Both leave a copy of themselves running that owns the clipboard, so their output must not be a pipe.
+    c.stdout = .Null
+    c.stderr = .Null
+    c.timeout_ns = CLIPBOARD_WAIT_NS
+    let .Some(p) = (try std.sys.spawn_stdin(c)).ok() else { return false }
+    let sent = (try p.write_all(png)).ok().is_some()
+    match (try p.close_exit()).ok() { .Some(end) => sent && end is .Code { code: 0 }, .None => false }
+}

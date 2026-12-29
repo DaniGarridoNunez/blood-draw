@@ -1,0 +1,105 @@
+/// Nothing is lost without a question: whether the drawing has changes, what happens before it
+/// goes away, and a fresh board. No command here touches a file; requests do.
+namespace blood_draw
+
+/// Whether closing now would lose something. An empty board without a file has nothing to lose.
+pub fn App.dirty(a: App) -> bool {
+    if a.typing_changed() { return true }
+    if a.current_path.is_none() && a.board_name.is_empty() && a.ed.doc.elements.is_empty() { return false }
+    a.ed.rev != a.saved_rev || a.ed.prefs.bg != a.saved_bg
+}
+
+/// Whether the open text differs from what it was when typing began. A new text that is still
+/// empty does not count.
+priv fn App.typing_changed(a: App) -> bool {
+    let .Some(t) = a.edit else { return false }
+    a.preedit.is_some() || a.ed.changed_since_begin(t.id)
+}
+
+/// Marks the drawing as it is now as saved.
+pub fn App.mark_saved(mut a: App) {
+    a.saved_rev = a.ed.rev
+    a.saved_bg = a.ed.prefs.bg
+}
+
+/// Finishes a drag where the pointer is, as if the button came up.
+pub fn App.settle_drag(mut a: App) {
+    if a.gesture is .Path { .. } { a.finish_path() }
+    if !(a.gesture is .None) {
+        let at = a.pointer
+        a.pointer_up(at, ui.Mods {})
+    }
+    a.map_drag = .None
+}
+
+/// Finishes everything half done, so `dirty` and a save see all of it.
+pub fn App.settle_work(mut a: App) {
+    a.settle_drag()
+    a.finish_edit()
+    // A slider that is still held keeps its change open.
+    a.ed.commit()
+}
+
+/// Goes on with `after` when nothing is lost by it, and asks otherwise.
+pub fn App.leave(mut a: App, after: After) {
+    a.settle_work()
+    a.after = .None
+    a.pending = .None
+    a.tip = .None
+    if a.dirty() { a.overlay = .Unsaved(after) } else { a.go_on(after) }
+}
+
+/// Does what waited for the drawing. Its changes are saved or given up by now.
+pub fn App.go_on(mut a: App, after: After) {
+    a.overlay = .None
+    match after {
+        .Exit => a.exit_approved = true
+        .Open => a.requests.push(.Ask(.Open))
+        .OpenDropped => a.requests.push(.OpenBoard(a.dropped.clone()))
+        .New => {
+            let kept = Doc { elements: a.ed.clipboard.clone() }.asset_ids()
+            a.ed.load(Doc {})
+            a.assets.retain(kept)
+            a.ed.prefs.bg = CanvasBg {}
+            a.detach()
+        }
+        .Reset => {
+            a.ed.begin()
+            a.ed.doc.elements.clear()
+            a.ed.selection.clear()
+            a.ed.commit()
+            a.detach()
+            a.say("Canvas cleared. Undo brings it back")
+        }
+    }
+}
+
+/// Lets go of the file, so the next save asks where to and never writes over the old drawing.
+priv fn App.detach(mut a: App) {
+    a.current_path = .None
+    a.board_name = ""
+    a.ed.cam = Camera {}
+    a.ed.tool = .Select
+    a.welcome = true
+    a.crowded = false
+    a.mark_saved()
+}
+
+/// Goes on with what waited for this save, unless something changed again.
+pub fn App.saved(mut a: App) {
+    a.settle_text()
+    a.mark_saved()
+    if std.mem.replace(mut a.after, .None) is .Some(after) { a.leave(after) }
+}
+
+/// Takes the drawing from the recovery file. It has no file of its own yet, so Save asks for one.
+pub fn App.restore_work(mut a: App) {
+    let .Some(board) = std.mem.replace(mut a.recovered, .None) else { return }
+    let name = board.name.clone()
+    a.show(move board)
+    a.board_name = name
+    a.current_path = .None
+    // No revision has this number, so the drawing counts as changed.
+    a.saved_rev = std.u64.MAX
+    a.say("Drawing restored. Save it to keep it")
+}

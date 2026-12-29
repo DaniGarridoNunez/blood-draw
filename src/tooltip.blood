@@ -1,0 +1,60 @@
+/// The one tooltip of the window. Every button describes itself for screen readers, with its key.
+/// The tooltip shows that same text, so no control needs code of its own for it.
+namespace blood_draw
+
+/// Nanoseconds the pointer rests on a control before its tooltip opens.
+pub const TIP_DELAY: u64 = 450_000_000
+
+/// What the pointer rests on, and since when.
+@derive(Copy)
+pub struct Hover {
+    id: ui.Id = ui.Id.none()
+    since: u64 = 0
+    /// A press or a key hides the tooltip until the pointer goes to another control.
+    pub quiet: bool = false
+}
+
+/// Whether this kind of input hides a tooltip.
+pub fn hides_tip(kind: u32) -> bool {
+    kind == ui.engine.EV_DOWN || kind == ui.engine.EV_SCROLL || kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT || kind == ui.engine.EV_BLUR
+}
+
+/// Shows and hides the tooltip. Returns whether the window has to be drawn again.
+pub fn Hover.tick(mut h: Hover, mut a: App, w: ui.Scene<Msg>, now: u64) -> bool {
+    let id = w.hovered()
+    if id != h.id {
+        h.id = id
+        h.since = now
+        h.quiet = false
+    }
+    let calm = !h.quiet && a.overlay is .None | .Color(_) && a.gesture is .None && a.map_drag.is_none()
+    let waiting = now < h.since + TIP_DELAY
+    if !calm || waiting || id.is_none() {
+        let was = a.tip.is_some()
+        a.tip = .None
+        return was
+    }
+    if a.tip.is_some() { return false }
+    let shown = tip_of(w, id)
+    // Asking again on every turn would not find more.
+    if shown.is_none() { h.quiet = true }
+    a.tip = shown
+    a.tip.is_some()
+}
+
+/// The described name of control `id` and its box on the screen. Panels and the board have none.
+pub fn tip_of(w: ui.Scene<Msg>, id: ui.Id) -> Option<Tip> {
+    let .Some(at) = w.rect_of(id) else { return .None }
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    for n in nodes {
+        if n.id != id.bits { continue }
+        if n.role != ui.engine.Role.Button.raw() { return .None }
+        let from = n.label_at.to_u64()
+        let text = std.text.from_utf8_lossy(bytes[from..from + n.label_len.to_u64()])
+        return if text.is_empty() { .None } else { .Some(Tip { text, at: Bounds { x: at.x, y: at.y, w: at.w, h: at.h } }) }
+    }
+    .None
+}

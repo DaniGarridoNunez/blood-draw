@@ -1,0 +1,157 @@
+/// Lines and arrows with more than two points: drawing them press by press and bending them.
+namespace blood_draw
+
+/// Screen points the pointer must travel from a bend handle before the line bends.
+priv const BEND_SLOP: f32 = 4.0
+/// Screen points around the first point of a line where a press closes it.
+priv const CLOSE_REACH: f32 = 10.0
+
+/// Where the loose end of a growing line goes: on the grid when snapping is on, and at a multiple
+/// of 15 degrees from the point before it while Shift is down.
+pub fn App.loose_end(a: App, before: Pt, p: Pt, mods: ui.Mods) -> Pt {
+    let to = a.snapped(p, mods)
+    if mods.shift { constrain_angle(before, to) } else { to }
+}
+
+/// Whether a press at `p` would close the line on its first point.
+pub fn App.closes_path(a: App, e: Element, p: Pt) -> bool {
+    e.kind is .Line && e.points.len() >= 4 && a.ed.cam.to_screen(e.world_points()[0]).dist(p) <= CLOSE_REACH
+}
+
+/// Moves the loose end to the pointer.
+pub fn App.stretch_path(mut a: App, id: u64, p: Pt, mods: ui.Mods) {
+    let .Some(i) = a.ed.doc.index_of(id) else { return }
+    let e = a.ed.doc.elements[i]
+    let pts = e.world_points()
+    let last = pts.len() - 1
+    let to = if a.closes_path(e, p) { pts[0] } else { a.loose_end(pts[last - 1], p, mods) }
+    pts[last] = to
+    let arrow = e.kind is .Arrow
+    a.ed.doc.elements[i].set_world_points(pts)
+    if arrow {
+        a.bind_hint = if mods.cmd { .None } else { a.ed.doc.bind_target(to, id) }
+        if a.bind_hint == a.ed.doc.elements[i].start_binding { a.bind_hint = .None }
+        a.ed.doc.elements[i].end_binding = a.bind_hint
+    }
+    a.reroute_one(id)
+}
+
+/// Fixes the loose end where the press is and starts the next piece. A double-click, or a press
+/// on the first point of a line, ends it.
+pub fn App.press_path(mut a: App, p: Pt, clicks: u32, mods: ui.Mods) {
+    let .Path { id } = a.gesture else { return }
+    let .Some(i) = a.ed.doc.index_of(id) else { return }
+    let e = a.ed.doc.elements[i]
+    let pts = e.world_points()
+    let last = pts.len() - 1
+    if a.closes_path(e, p) {
+        pts[last] = pts[0]
+        a.ed.doc.elements[i].set_world_points(pts)
+        a.end_path(id)
+        return
+    }
+    let to = a.loose_end(pts[last - 1], p, mods)
+    if clicks >= 2 || a.ed.cam.to_screen(to).dist(a.ed.cam.to_screen(pts[last - 1])) < DRAG_SLOP {
+        a.finish_path()
+        return
+    }
+    pts[last] = to
+    pts.push(to)
+    a.ed.doc.elements[i].end_binding = .None
+    a.ed.doc.elements[i].set_world_points(pts)
+}
+
+/// Ends a growing line at the last point that was pressed.
+pub fn App.finish_path(mut a: App) {
+    let .Path { id } = a.gesture else { return }
+    let .Some(i) = a.ed.doc.index_of(id) else {
+        a.gesture = .None
+        return
+    }
+    let pts = a.ed.doc.elements[i].world_points()
+    let _ = pts.try_remove(pts.len() - 1)
+    a.ed.doc.elements[i].end_binding = .None
+    a.ed.doc.elements[i].set_world_points(pts)
+    a.end_path(id)
+}
+
+/// Keeps the line when it has two points or more, and drops it otherwise.
+pub fn App.end_path(mut a: App, id: u64) {
+    a.gesture = .None
+    a.bind_hint = .None
+    let .Some(i) = a.ed.doc.index_of(id) else { return }
+    let e = a.ed.doc.elements[i]
+    if e.points.len() < 2 {
+        a.ed.rollback()
+        return
+    }
+    if e.kind is .Arrow {
+        let pts = e.world_points()
+        let to = a.ed.doc.bind_target(pts[pts.len() - 1], id)
+        a.ed.doc.elements[i].end_binding = if to == a.ed.doc.elements[i].start_binding { .None } else { to }
+    }
+    a.reroute_one(id)
+    a.ed.select_only(id)
+    a.ed.commit()
+    if !a.ed.tool_locked { a.ed.tool = .Select }
+    a.cursor = a.cursor_at(a.pointer)
+}
+
+/// Puts a new point into piece `ix` of a line, under the pointer.
+pub fn App.add_bend(mut a: App, id: u64, ix: u64, p: Pt, mods: ui.Mods) {
+    let .Some(i) = a.ed.doc.index_of(id) else { return }
+    let old = a.ed.doc.elements[i].world_points()
+    let pts: Vec<Pt> = []
+    for k in 0..old.len() {
+        pts.push(old[k])
+        if k == ix { pts.push(a.snapped(p, mods)) }
+    }
+    a.ed.doc.elements[i].set_world_points(pts)
+    a.reroute_one(id)
+}
+
+/// What the gesture in progress measures: a size, a length with its direction, or a turn.
+pub fn App.measure(a: App) -> Option<str> {
+    match a.gesture {
+        .Create { id, .. } | .Path { id } => {
+            let .Some(i) = a.ed.doc.index_of(id) else { return .None }
+            let e = a.ed.doc.elements[i]
+            if e.kind.is_linear() && e.points.len() < 2 { return .None }
+            if e.kind.is_linear() { return leg_text(e, e.points.len() - 2) }
+            size_of(e.bounds())
+        }
+        .Point { id, ix } => {
+            let .Some(i) = a.ed.doc.index_of(id) else { return .None }
+            leg_text(a.ed.doc.elements[i], if ix == 0 { 0 } else { ix - 1 })
+        }
+        .Resize { before, .. } => {
+            let free = a.ed.free_ids()
+            if before.len() == 1 && a.ed.doc.index_of(before[0].id) is .Some(i) { return size_of(a.ed.doc.elements[i].bounds()) }
+            size_of(a.ed.doc.extent(free) ?? Bounds {})
+        }
+        .Rotate { before, center, start } => {
+            let turn = if before.len() == 1 && a.ed.doc.index_of(before[0].id) is .Some(i) { a.ed.doc.elements[i].angle } else { bearing(center, a.world(a.pointer)) - start }
+            .Some("${degrees(turn)}°")
+        }
+        _ => .None
+    }
+}
+
+priv fn degrees(rad: f32) -> i64 {
+    let d = std.f32.round(std.f32.rem_euclid(rad, std.f32.TAU) * 180.0 / std.f32.PI).to_i64()
+    d % 360
+}
+
+priv fn size_of(b: Bounds) -> Option<str> {
+    if b.w < 1.0 && b.h < 1.0 { return .None }
+    .Some("${std.f32.round(b.w).to_i64()} × ${std.f32.round(b.h).to_i64()}")
+}
+
+/// Length and direction of piece `ix` of a line. Zero degrees points right and 90 points up.
+priv fn leg_text(e: Element, ix: u64) -> Option<str> {
+    let p = e.world_points()
+    if ix + 1 >= p.len() { return .None }
+    let d = p[ix + 1].sub(p[ix])
+    if d.length() < 1.0 { return .None }
+    .Some("${std.f32.round(d.length()).to_i64()} · ${degrees(std.f32.atan2(-d.y, d.x))}°")
+}

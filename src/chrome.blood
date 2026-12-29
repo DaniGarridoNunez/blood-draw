@@ -1,0 +1,424 @@
+/// Everything around the board: toolbar, inspector, menus, bars and dialogs.
+/// Panels only show state and send actions; the reducer decides what those do.
+namespace blood_draw
+
+/// The colors of the panels for one theme.
+pub struct Skin {
+    dark: bool
+    faces: Faces
+    panel: ui.Color
+    line: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    hover: ui.Color
+    active: ui.Color
+    accent: ui.Color
+    on_accent: ui.Color
+    danger: ui.Color
+    field: ui.Color
+    mac: bool
+}
+
+pub fn Skin.of(a: App) -> Skin {
+    let dark = a.ed.prefs.theme is .Dark
+    if dark {
+        return Skin {
+            dark, faces: a.faces, mac: a.mac
+            panel: hex(0x27282B), line: hex(0x414246), text: hex(0xF7F6F2), muted: hex(0xB0B1B6)
+            hover: hex(0x37383C), active: hex(0x593532), accent: hex(ACCENT_DARK), on_accent: hex(0x2D1613)
+            danger: hex(0xFFA995), field: hex(0x1E1F22)
+        }
+    }
+    Skin {
+        dark, faces: a.faces, mac: a.mac
+        panel: hex(0xFFFFFF), line: hex(0xE1E0DD), text: hex(0x252526), muted: hex(0x696969)
+        hover: hex(0xF2F1EE), active: hex(0xFFE7E0), accent: hex(ACCENT_LIGHT), on_accent: hex(0xFFFFFF)
+        danger: hex(0xA51732), field: hex(0xF6F5F2)
+    }
+}
+
+priv fn hex(rgb: u32) -> ui.Color { Ink.rgb(rgb).color() }
+
+/// Where the panels start. The buttons of a Mac window lie over its top edge.
+pub fn Skin.top(s: Skin) -> f32 { if s.mac { 40.0 } else { 16.0 } }
+
+priv const EDGE: f32 = 16.0
+priv const MENU_W: f32 = 498.0
+
+/// A raised card. `v` declares its content.
+pub fn Skin.card(s: Skin, mut v: ui.View<Msg>, pad: f32, overlay: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(s.panel)
+        border: .Some(s.line)
+        border_w: 1.0
+        radius: if pad > 6.0 { 19.0 } else { 15.0 }
+        squircle: true
+        pad: ui.Insets.all(pad)
+        shadow_blur: if overlay { 32.0 } else { 18.0 }
+        shadow_dy: if overlay { 10.0 } else { 4.0 }
+        shadow_alpha: if s.dark { 0.45 } else if overlay { 0.18 } else { 0.12 }
+        overlay
+    })
+}
+
+/// Keeps presses and scrolls on a panel from reaching the board below it. A panel that scrolls
+/// lets the wheel through, because the toolkit scrolls only what nobody took.
+priv fn absorb(mut v: ui.View<Msg>, scrolls: bool = false) {
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } => .Send(.Start)
+            .Wheel { .. } if !scrolls => .Take
+            _ => .Pass
+        }
+    }
+}
+
+priv fn draw_icon(mut v: ui.View<Msg>, icon: Icon, ink: ui.Color, size: f32) {
+    v.canvas_static("icon", ui.Size { w: size, h: size }) { mut c => paint_icon(mut c, icon, ink, size) }
+}
+
+/// Height of a one-line label. The host cuts glyphs at the box, so this leaves room for descenders.
+priv fn line_box(pt: f32) -> ui.Sizing { .Fixed { pt: std.f32.ceil(pt * 1.4) } }
+
+priv fn words(mut v: ui.View<Msg>, key: str, text: str, pt: f32, face: u8, color: ui.Color) {
+    v.text_box(key, text, .Hug, line_box(pt), v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) }))
+}
+
+@derive(Copy, Eq)
+pub enum ButtonState { Idle, Active, Off }
+
+/// A square button with an icon. `Off` is dimmed and does nothing.
+pub fn Skin.icon_button(s: Skin, mut v: ui.View<Msg>, key: str, label: str, icon: Icon, w: f32, h: f32, state: ButtonState, action: Action) {
+    let ink = match state { .Active => s.accent, .Idle => s.text, .Off => s.muted.scale_alpha(0.45) }
+    let style = v.style(ui.Style {
+        radius: 8.0, squircle: true
+        pressed_bg: if state is .Off { .None } else { .Some(s.active) }
+        bg: if state is .Active { .Some(s.active) } else { .Some(ui.Color.clear()) }
+        hover_bg: if state is .Idle { .Some(s.hover) } else { .None }
+    })
+    v.col(key, ui.Box { style, justify: .Center, ..ui.Box.fixed(w, h).with_align(.Center) }) { v =>
+        // One that is off still takes the pointer, so its tooltip can tell what it is.
+        v.on_click(if state is .Off { .Start } else { .Do(action) })
+        v.describe_label(with_hint(label, action, s.mac))
+        if state is .Off { v.describe(ui.DISABLED, "") }
+        draw_icon(mut v, icon, ink, 20.0)
+    }
+}
+
+pub fn query_id() -> ui.Id { ui.key("root").child("modal").child("frame").child("card").child("search").child("query") }
+
+pub fn draw_chrome(a: App, mut v: ui.View<Msg>) {
+    let s = Skin.of(a)
+    if !a.ed.prefs.zen_mode {
+        if a.welcome && a.ed.doc.elements.is_empty() && a.ed.tool is .Select && a.overlay is .None { draw_welcome(s, mut v) }
+        draw_toolbar(a, s, mut v)
+        draw_document(a, s, mut v)
+        if shows_inspector(a) && !(a.w < 1120.0 && a.overlay is .Color(_)) { draw_inspector(a, s, mut v) }
+        draw_bottom_bar(a, s, mut v)
+        draw_utilities(a, s, mut v)
+        draw_guidance(a, s, mut v)
+    }
+    if a.ed.prefs.minimap_visible { draw_minimap(a, s, mut v) }
+    if a.measure() is .Some(text) { draw_measure(a, s, mut v, text) }
+    if a.tip is .Some(t) { draw_tip(a, s, mut v, t) }
+    if !a.toast.is_empty() && a.overlay is .None | .Color(_) { draw_toast(a, s, mut v) }
+    if a.drop_hover { draw_drop_zone(a, s, mut v) }
+    match a.overlay {
+        .None => ()
+        .Menu => draw_menu(a, s, mut v)
+        .Context { x, y } => draw_context(a, s, mut v, pt(x, y))
+        .Palette => draw_palette(a, s, mut v)
+        .Find => draw_find(a, s, mut v)
+        .Shortcuts => draw_shortcuts(a, s, mut v)
+        .Color(slot) => draw_colors(a, s, mut v, slot)
+        .Unsaved(_) | .Replace | .Restore => draw_question(a, s, mut v)
+        .Export => draw_export(a, s, mut v)
+        .Files => draw_files(a, s, mut v)
+    }
+    if a.edit.is_none() { bind_keys(a, mut v) }
+}
+
+/// Declares the window shortcuts. They are off while a text is being edited, and an open window
+/// over the board has its own.
+priv fn bind_keys(a: App, mut v: ui.View<Msg>) {
+    if !(a.overlay is .None) { return }
+    for c in commands() { for k in c.chords { v.key(k.key, k.mods, .Do(c.action)) } }
+    for (chord, action) in board_keys() { v.key(chord.key, chord.mods, .Do(action)) }
+}
+
+pub fn Focus.id(f: Focus) -> ui.Id { match f { .Board => board_id(), .Query => query_id(), .FilePath => path_id(), .FileName => name_id(), .Hex => hex_id(), .FolderName => folder_id() } }
+
+/// Pads a full-window layer so its first child lands at `x`, `y`. The layer itself takes no input.
+priv fn corner(mut v: ui.View<Msg>, x: f32, y: f32) -> ui.StyleId {
+    v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+}
+
+priv fn divider(s: Skin, mut v: ui.View<Msg>, key: str, w: f32, h: f32) {
+    v.rect(key, ui.Box { style: v.style(ui.Style { bg: .Some(s.line) }), ..ui.Box.fixed(w, h) })
+}
+
+/// Room for the document is independent of the number of drawing tools.
+priv fn fit_name(name: str, width: f32, size: f32) -> str {
+    if text_width(name, .Normal, size) <= width { return name.clone() }
+    let n: u64 = 48
+    let short = clip_name(name, n)
+    while n > 6 && text_width(short, .Normal, size) > width {
+        n -= 1
+        short = clip_name(name, n)
+    }
+    short
+}
+
+priv fn draw_document(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let room = if a.compact() { a.w / 2.0 - 146.0 } else { 460.0 }
+    let dirty = a.dirty()
+    let allowance = room - (if dirty { 182.0 } else { 122.0 })
+    let name = fit_name(a.shown_name(), allowance - 4.0, 14.0)
+    v.col("document", ui.Box { style: corner(mut v, EDGE, s.top()), ..ui.Box.fill() }) { v =>
+        v.row("card", ui.Box { style: s.card(mut v, 4.0, false), align: .Center, gap: 4.0, ..ui.Box.hug() }) { v =>
+            let button = v.style(ui.Style { radius: 10.0, bg: .Some(if a.overlay is .Menu { s.active } else { ui.Color.clear() }), hover_bg: .Some(s.hover), pressed_bg: .Some(s.active), pad: ui.Insets.xy(6.0, 0.0) })
+            v.row("menu", ui.Box { style: button, align: .Center, gap: 6.0, w: .Hug, h: .Fixed { pt: 36.0 } }) { v =>
+                v.on_click(.Do(.OpenMenu))
+                v.describe_label(if name == a.shown_name() { "Menu" } else { "Menu · ${a.shown_name()}" })
+                v.canvas_static("mark", ui.Size { w: 26.0, h: 26.0 }) { mut c => ink_star(mut c, 13.0, 13.0, 12.5) }
+                let w = std.f32.min(allowance, std.f32.ceil(text_width(name, .Normal, 14.0)) + 4.0)
+                v.text_box("name", name, .Fixed { pt: w }, line_box(13.5), v.style(ui.Style { font: ui.Font.sized(13.5, s.faces.semibold), color: .Some(s.text) }))
+                if dirty {
+                    v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(s.accent), radius: 3.0 }), ..ui.Box.fixed(6.0, 6.0) })
+                    words(mut v, "edited", "Edited", 11.5, s.faces.medium, s.accent)
+                }
+                draw_icon(mut v, .Down, s.muted, 16.0)
+            }
+            divider(s, mut v, "rule", 1.0, 20.0)
+            s.icon_button(mut v, "save", "Save", .Save, 34.0, 36.0, .Idle, .Save)
+        }
+        absorb(mut v)
+    }
+}
+
+priv fn draw_utilities(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let wrap = v.style(ui.Style { pad: ui.Insets { top: s.top(), right: EDGE } })
+    v.col("utilities", ui.Box { style: wrap, ..ui.Box.fill().with_align(.End) }) { v =>
+        v.row("card", ui.Box { style: s.card(mut v, 4.0, false), gap: 3.0, align: .Center, ..ui.Box.hug() }) { v =>
+            if a.compact() {
+                s.icon_button(mut v, "commands", "Command palette", .Command, 34.0, 36.0, .Idle, .OpenPalette)
+            } else {
+                let cmd = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(s.hover), pressed_bg: .Some(s.active), radius: 10.0, pad: ui.Insets.xy(8.0, 0.0) })
+                v.row("commands", ui.Box { style: cmd, gap: 8.0, align: .Center, w: .Hug, h: .Fixed { pt: 36.0 } }) { v =>
+                    v.on_click(.Do(.OpenPalette))
+                    v.describe_label(with_hint("Command palette", .OpenPalette, s.mac))
+                    draw_icon(mut v, .Command, s.text, 18.0)
+                    words(mut v, "label", "Commands", 12.5, s.faces.medium, s.text)
+                    key_cap(s, mut v, "key", hint_of(.OpenPalette, s.mac))
+                }
+            }
+            divider(s, mut v, "line", 1.0, 20.0)
+            s.icon_button(mut v, "find", "Find on canvas", .Search, 32.0, 36.0, .Idle, .OpenFind)
+            s.icon_button(mut v, "theme", if s.dark { "Light theme" } else { "Dark theme" }, if s.dark { .Sun } else { .Moon }, 32.0, 36.0, .Idle, .ToggleTheme)
+            s.icon_button(mut v, "help", "Keyboard shortcuts", .Help, 32.0, 36.0, .Idle, .OpenShortcuts)
+            let export = v.style(ui.Style { radius: 10.0, squircle: true, bg: .Some(s.accent), hover_bg: .Some(if s.dark { hex(0xFFA398) } else { hex(0xBC3026) }), pressed_opacity: .Some(0.8) })
+            v.row("export", ui.Box { style: export, justify: .Center, gap: 6.0, ..ui.Box.fixed(88.0, 36.0).with_align(.Center) }) { v =>
+                v.on_click(.Do(if a.export.format is .Png { .ExportPng } else { .ExportSvg }))
+                v.describe_label(with_hint("Export", .ExportPng, s.mac))
+                draw_icon(mut v, .Export, s.on_accent, 18.0)
+                words(mut v, "label", "Export", 13.0, s.faces.semibold, s.on_accent)
+            }
+        }
+        absorb(mut v)
+    }
+}
+
+priv const DOCK_H: f32 = 70.0
+priv fn App.compact(a: App) -> bool { a.w < 1270.0 }
+pub fn App.dock_y(a: App) -> f32 { a.h - EDGE - DOCK_H }
+
+/// Three separators and the shell take 55 points. All tools stay one click away.
+priv fn draw_toolbar(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let width = std.f32.min(56.0, std.f32.floor((a.w - EDGE * 2.0 - 55.0) / 14.0))
+    let shell = v.style(ui.Style {
+        bg: .Some(hex(0x222326)), gradient: .Some(ui.Gradient { from: hex(0x343538), to: hex(0x212225), vertical: true, rim_alpha: 0.18 })
+        radius: 21.0, squircle: true, pad: ui.Insets.all(7.0)
+        shadow_blur: 24.0, shadow_dy: 7.0, shadow_alpha: if s.dark { 0.52 } else { 0.24 }
+    })
+    v.col("toolbar", ui.Box { style: corner(mut v, 0.0, a.dock_y()), ..ui.Box.fill().with_align(.Center) }) { v =>
+        v.row("bar", ui.Box { style: shell, align: .Center, ..ui.Box.hug() }) { v =>
+            for i in 0..=TOOLBAR.len() {
+                if i == 2 || i == 7 || i == TOOLBAR.len() {
+                    v.row_at("space", i, ui.Box { justify: .Center, ..ui.Box.fixed(13.0, 28.0) }) { v =>
+                        v.rect("rule", ui.Box { style: v.style(ui.Style { bg: .Some(hex(0x535457)) }), ..ui.Box.fixed(1.0, 28.0) })
+                    }
+                }
+                draw_tool(a, s, mut v, i, width)
+            }
+        }
+        absorb(mut v)
+    }
+}
+
+priv fn draw_tool(a: App, s: Skin, mut v: ui.View<Msg>, ix: u64, width: f32) {
+    let lock = ix == TOOLBAR.len()
+    let t = if lock { Tool.Select } else { TOOLBAR[ix] }
+    let on = if lock { a.ed.tool_locked } else { a.ed.tool == t }
+    let name = if lock { "Keep tool active after drawing" } else { t.label() }
+    let caption = if lock { if on { "Pinned" } else { "Pin tool" } } else {
+        match t { .Rectangle => "Box", .StickyNote => "Note", _ => name.clone() }
+    }
+    let action: Action = if lock { .ToggleToolLock } else { .Use(t) }
+    let ink = if on { hex(0x231B1A) } else { hex(0xFAF9F6) }
+    let style = v.style(ui.Style {
+        radius: 14.0, squircle: true, animate: true
+        bg: .Some(if on { hex(0xFF806C) } else { ui.Color.clear() })
+        hover_bg: .Some(hex(if on { 0xFF917E } else { 0x494A4D }))
+        pressed_bg: .Some(hex(if on { 0xFA6B58 } else { 0x606165 }))
+    })
+    v.col_at("tool", ix, ui.Box { style, justify: .Center, gap: 2.0, ..ui.Box.fixed(width, 56.0).with_align(.Center) }) { v =>
+        v.on_click(.Do(action))
+        v.describe_label(with_hint(name, action, s.mac))
+        let icon: Icon = if lock { if on { .Lock } else { .Unlock } } else { .Tool(t) }
+        draw_icon(mut v, icon, ink, 24.0)
+        if width >= 50.0 { words(mut v, "name", caption, 10.5, s.faces.medium, if on { ink } else { hex(0xDDDEE0) }) }
+    }
+}
+
+priv fn draw_bottom_bar(a: App, s: Skin, mut v: ui.View<Msg>) {
+    // When the dock needs the full width, move both clusters into the space above it.
+    let tight = a.compact()
+    let y = if tight { s.top() } else { a.dock_y() + 13.0 }
+    let wrap = v.style(ui.Style { pad: ui.Insets { left: if tight { EDGE + 38.0 } else { EDGE }, top: y, right: EDGE } })
+    v.row("bottom", ui.Box { style: wrap, gap: 8.0, justify: if tight { .Center } else { .SpaceBetween }, ..ui.Box.fill() }) { v =>
+        v.row("zoom", ui.Box { style: s.card(mut v, 5.0, false), align: .Center, gap: 1.0, ..ui.Box.hug() }) { v =>
+            s.icon_button(mut v, "out", "Zoom out", .Minus, 32.0, 32.0, .Idle, .ZoomOut)
+            let style = v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(s.hover), color: .Some(s.text), font: ui.Font.aligned(12.5, s.faces.medium, .Center) })
+            let percent = std.f32.round(a.ed.cam.zoom * 100.0).to_u64()
+            v.button_box("reset", "$percent%", .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, style, .Do(.ZoomReset))
+            v.describe_label(with_hint("Zoom $percent%. Click for 100%", .ZoomReset, s.mac))
+            s.icon_button(mut v, "in", "Zoom in", .Plus, 32.0, 32.0, .Idle, .ZoomIn)
+            divider(s, mut v, "line", 1.0, 20.0)
+            s.icon_button(mut v, "fit", "Zoom to fit", .Fit, 32.0, 32.0, .Idle, .ZoomFit)
+            s.icon_button(mut v, "map", "Minimap", .Map, 32.0, 32.0, if a.ed.prefs.minimap_visible { .Active } else { .Idle }, .ToggleMinimap)
+        }
+        absorb(mut v)
+        v.row("history", ui.Box { style: s.card(mut v, 5.0, false), align: .Center, gap: 1.0, ..ui.Box.hug() }) { v =>
+            s.icon_button(mut v, "undo", "Undo", .Undo, 32.0, 32.0, if a.ed.history.undo.is_empty() { .Off } else { .Idle }, .Undo)
+            s.icon_button(mut v, "redo", "Redo", .Redo, 32.0, 32.0, if a.ed.history.redo.is_empty() { .Off } else { .Idle }, .Redo)
+        }
+        absorb(mut v)
+    }
+}
+
+pub fn App.map_top(a: App) -> f32 { a.dock_y() - 12.0 - MINIMAP_H - 10.0 }
+
+priv fn draw_minimap(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let x = if a.panel_left { a.w - EDGE - MINIMAP_W - 10.0 } else { EDGE }
+    let y = a.map_top()
+    v.col("minimap", ui.Box { style: corner(mut v, x, y), ..ui.Box.fill() }) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 4.0, false), ..ui.Box.hug() }) { v =>
+            let paper = v.style(ui.Style { bg: .Some(a.ed.prefs.bg.ink(a.ed.prefs.theme).color()), radius: 7.0, clip_children: true })
+            v.stack("map", ui.Box { style: paper, ..ui.Box.fixed(MINIMAP_W, MINIMAP_H) }) { v =>
+                let size = ui.Size { w: MINIMAP_W, h: MINIMAP_H }
+                for i in 0..a.minimap.blocks.len() {
+                    v.stack_ix(i, ui.Box.fill()) { v => v.canvas_static("ink", size) { mut c => paint_batch(mut c, a.minimap.blocks[i]) } }
+                }
+                v.stack("window", ui.Box.fill()) { v =>
+                    let w = a.minimap.window
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w.x, w.y, w.w, w.h), fill: s.accent.with_alpha(0.10), radius: 3.0, border_w: 1.5, border_color: s.accent })
+                }
+            }
+            v.on_drag { ev => .Some(.MinimapTo { x: ev.ratio_x() * MINIMAP_W, y: ev.ratio_y() * MINIMAP_H, done: ev.kind is .End | .Cancel }) }
+            v.describe_label("Minimap")
+        }
+        absorb(mut v)
+    }
+}
+
+priv fn draw_toast(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: if a.ed.prefs.zen_mode { 28.0 } else { EDGE + DOCK_H + 12.0 } } })
+    v.col("toast", ui.Box { style: layer, justify: .End, ..ui.Box.fill().with_align(.Center) }) { v =>
+        let pill = v.style(ui.Style { bg: .Some(hex(if s.dark { 0xF7F6F2 } else { 0x28292C })), radius: 9.0, pad: ui.Insets.xy(16.0, 9.0), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.25 })
+        v.row("pill", ui.Box { style: pill, ..ui.Box.hug() }) { v =>
+            words(mut v, "text", fit_name(a.toast, a.w - 2.0 * (EDGE + PANEL_W + 24.0), 13.5), 13.0, s.faces.medium, hex(if s.dark { 0x252526 } else { 0xFFFFFF }))
+            v.describe_live_polite()
+        }
+    }
+}
+
+/// Shows that the window takes what is dragged over it.
+priv fn draw_drop_zone(a: App, s: Skin, mut v: ui.View<Msg>) {
+    v.stack("drop", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), ..ui.Box.fill() }) { v =>
+        let at = ui.Rect.new(8.0, 8.0, a.w - 16.0, a.h - 16.0)
+        let _ = v.paint_rect(ui.PaintRect { at, fill: s.accent.with_alpha(0.07), radius: 14.0, border_w: 2.0, border_color: s.accent.with_alpha(0.75) })
+        v.col("middle", ui.Box { justify: .Center, ..ui.Box.fill().with_align(.Center) }) { v =>
+            let pill = v.style(ui.Style { bg: .Some(s.accent), radius: 18.0, pad: ui.Insets.xy(18.0, 0.0), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.22 })
+            v.row("pill", ui.Box { style: pill, align: .Center, w: .Hug, h: .Fixed { pt: 36.0 } }) { v =>
+                words(mut v, "text", "Drop image or drawing to add to canvas", 13.5, s.faces.medium, s.on_accent)
+                v.describe_live_polite()
+            }
+        }
+    }
+}
+
+/// A small dark box over everything, inside the window.
+priv fn floating(mut v: ui.View<Msg>, a: App, key: str, at: Pt, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    let x = std.f32.clamp(at.x, 6.0, std.f32.max(a.w - w - 6.0, 6.0))
+    let y = std.f32.clamp(at.y, if a.mac && x < 90.0 { 40.0 } else { 6.0 }, std.f32.max(a.h - h - 6.0, 6.0))
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.col(key, ui.Box { style: layer, ..ui.Box.fill() }) { v =>
+        let box = v.style(ui.Style { bg: .Some(hex(0x28292C)), border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12)), border_w: 1.0, radius: 7.0, shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: 0.22 })
+        v.row("box", ui.Box { style: box, justify: .Center, ..ui.Box.fixed(w, h).with_align(.Center) }) { v => body(mut v) }
+    }
+}
+
+/// The size, length or angle of what is being drawn, next to the pointer.
+priv fn draw_measure(a: App, s: Skin, mut v: ui.View<Msg>, text: str) {
+    let w = text_width(text, .Normal, 12.0) + 18.0
+    // On the other side of the pointer where the window ends.
+    let x = if a.pointer.x + 18.0 + w > a.w - 6.0 { a.pointer.x - 14.0 - w } else { a.pointer.x + 18.0 }
+    let y = if a.pointer.y + 44.0 > a.h - 6.0 { a.pointer.y - 40.0 } else { a.pointer.y + 18.0 }
+    floating(mut v, a, "measure", pt(x, y), w, 24.0) { v => words(mut v, "text", text, 12.0, s.faces.medium, hex(0xFFFFFF)) }
+}
+
+/// The name of the control under the pointer: below it, or above it at the bottom of the window.
+priv fn draw_tip(a: App, s: Skin, mut v: ui.View<Msg>, t: Tip) {
+    let w = std.f32.min(text_width(t.text, .Normal, 12.0) + 18.0, a.w - 12.0)
+    let below = t.at.bottom() + 8.0
+    let y = if below + 26.0 > a.h - 6.0 || t.at.y >= a.dock_y() { t.at.y - 34.0 } else { below }
+    floating(mut v, a, "tip", pt(t.at.center().x - w / 2.0, y), w, 26.0) { v => words(mut v, "text", t.text, 12.0, s.faces.medium, hex(0xFFFFFF)) }
+}
+
+/// How far a panel is scrolled and how much of it lies outside, in points.
+@derive(Copy, Eq, Show)
+pub struct ScrollCue { pub at: f32 = 0.0, pub most: f32 = 0.0 }
+
+priv const FADE: f32 = 26.0
+
+/// Shows that a panel goes on: its content fades out at the edge, and a bar tells the place.
+/// Lies over the panel and takes no input.
+priv fn scroll_marks(s: Skin, mut v: ui.View<Msg>, key: str, cue: ScrollCue, at: ui.Rect) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } })
+    v.col(key, ui.Box { style: layer, ..ui.Box.fill() }) { v =>
+        v.stack("area", ui.Box.fixed(at.w, at.h)) { v =>
+            // Until the first frame is measured, take it that there is more below.
+            let below = cue.most <= 0.0 || cue.at < cue.most - 1.0
+            for i in 0..8 {
+                let step = FADE / 8.0
+                let k = (i + 1).to_f32() / 8.0
+                if below { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, at.h - FADE + step * i.to_f32(), at.w, step), fill: s.panel.with_alpha(k * 0.92) }) }
+                if cue.at > 1.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, FADE - step * (i + 1).to_f32(), at.w, step), fill: s.panel.with_alpha(k * 0.92) }) }
+            }
+            if cue.most > 0.0 {
+                let track = at.h - 8.0
+                let size = std.f32.max(track * at.h / (at.h + cue.most), 28.0)
+                let y = 4.0 + (track - size) * std.f32.clamp(cue.at / cue.most, 0.0, 1.0)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.w - 6.0, y, 4.0, size), fill: s.muted.with_alpha(0.55), radius: 2.0 })
+            }
+        }
+    }
+}
+
+/// A key as it looks on a keyboard.
+priv fn key_cap(s: Skin, mut v: ui.View<Msg>, key: str, text: str) {
+    let cap = v.style(ui.Style { bg: .Some(s.field), border: .Some(s.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(7.0, 0.0) })
+    v.row(key, ui.Box { style: cap, w: .Hug, h: .Fixed { pt: 24.0 }, min_w: 26.0, align: .Center, justify: .Center }) { v =>
+        words(mut v, "name", text, 12.0, s.faces.medium, s.text)
+    }
+}

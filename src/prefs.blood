@@ -1,0 +1,49 @@
+/// What the person chose for every drawing: the theme, Zen mode, the overview, the last folders
+/// and their own colors. It lives in the settings folder and never in a drawing.
+namespace blood_draw
+
+@derive(Eq, Show, std.Json)
+pub struct UserPrefs {
+    pub theme: Theme = .Light
+    pub zen_mode: bool = false
+    pub minimap_visible: bool = false
+    pub last_board_dir: str = ""
+    pub last_image_dir: str = ""
+    pub recent_colors: Vec<u32> = []
+}
+
+pub fn App.user_prefs(a: App) -> UserPrefs {
+    let p = a.ed.prefs
+    UserPrefs {
+        theme: p.theme, zen_mode: p.zen_mode, minimap_visible: p.minimap_visible
+        last_board_dir: a.folder.clone(), last_image_dir: a.image_folder.clone(), recent_colors: a.recent_colors.clone()
+    }
+}
+
+pub fn App.take_prefs(mut a: App, move p: UserPrefs) {
+    a.ed.prefs.theme = p.theme
+    a.ed.prefs.zen_mode = p.zen_mode
+    a.ed.prefs.minimap_visible = p.minimap_visible
+    // Older settings can hold a folder that only made sense where the app was started.
+    a.folder = if p.last_board_dir.starts_with("/") { p.last_board_dir } else { "" }
+    a.image_folder = if p.last_image_dir.starts_with("/") { p.last_image_dir } else { "" }
+    a.recent_colors = [c & 0xFFFFFF for c in p.recent_colors]
+    if a.recent_colors.len() > RECENT_MAX { a.recent_colors = a.recent_colors.slice(0, RECENT_MAX) }
+}
+
+priv const PREFS_FILE: str = "prefs.json"
+priv const MAX_PREFS_BYTES: u64 = 64 * 1024
+
+/// Reads the settings from `folder`. A missing or damaged file gives the usual ones.
+pub fn read_prefs(folder: str) -> UserPrefs needs { std.sys.Fs } {
+    let .Some(raw) = (try std.sys.Fs.read_regular_bounded("$folder/$PREFS_FILE", MAX_PREFS_BYTES)).ok() else { return UserPrefs {} }
+    (try std.json.decode_bytes<UserPrefs>(raw)).ok() ?? UserPrefs {}
+}
+
+pub fn write_prefs(folder: str, p: UserPrefs) -> bool needs { std.sys.Fs } {
+    let done = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic("$folder/$PREFS_FILE", std.bytes.of_str(std.json.encode(p)))?
+    }
+    (move done).ok().is_some()
+}

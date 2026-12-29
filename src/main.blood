@@ -1,0 +1,513 @@
+/// Opens the window, runs its loop, and renders to a PNG without a display.
+namespace blood_draw
+
+priv const WIDTH: f32 = 1440.0
+priv const HEIGHT: f32 = 900.0
+
+pub struct Options {
+    pub png: str = ""
+    pub frames: u64 = 2
+    pub w: f32 = WIDTH
+    pub h: f32 = HEIGHT
+    pub retina: bool = false
+    pub demo: bool = false
+    pub dark: bool = false
+    /// The drawing to open.
+    pub open: str = ""
+    /// Images to put on the board, in order.
+    pub images: Vec<str> = []
+    pub export_png: str = ""
+    pub export_svg: str = ""
+    pub scale: u32 = 1
+    pub transparent: bool = false
+    /// Palette commands to run before a headless render, by name.
+    pub commands: Vec<Action> = []
+}
+
+pub const USAGE: str = r#"usage: blood-draw [FILE] [--insert-image IMAGE]... [--demo] [--dark]
+       blood-draw [FILE] [--insert-image IMAGE]... [--demo] [--dark]
+                  [--export-png OUT.png [--scale 1|2|3]] [--export-svg OUT.svg] [--transparent]
+       blood-draw --headless-render OUT.png [--frames N] [--width W] [--height H] [--retina]
+                  [--run COMMAND]... [FILE] [--insert-image IMAGE]... [--demo] [--dark]
+FILE is a .bdraw or .excalidraw drawing, or an image.
+COMMAND is a name from the command palette, such as "Select all"."#
+
+pub struct BadUsage { pub why: str }
+
+priv fn number(args: Vec<str>, at: u64) -> u64 fails { BadUsage } {
+    if at >= args.len() { fail BadUsage { why: "missing number after ${args[at - 1]}" } }
+    let n = try { std.num.parse_u64(args[at])? } catch {
+        Malformed { .. } => fail BadUsage { why: "not a number: ${args[at]}" }
+        std.Overflow { .. } => fail BadUsage { why: "number too large: ${args[at]}" }
+    }
+    if n == 0 || n > 16384 { fail BadUsage { why: "out of range: ${args[at]}" } }
+    n
+}
+
+priv fn value(args: Vec<str>, at: u64) -> str fails { BadUsage } {
+    if at >= args.len() { fail BadUsage { why: "missing value after ${args[at - 1]}" } }
+    args[at].clone()
+}
+
+pub fn parse_options(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        let flag = true
+        match arg {
+            "--demo" => o.demo = true
+            "--dark" => o.dark = true
+            "--retina" => o.retina = true
+            "--transparent" => o.transparent = true
+            _ => flag = false
+        }
+        if flag { continue }
+        if !arg.starts_with("--") {
+            o.open = arg
+            continue
+        }
+        // The rest take a value.
+        match arg {
+            "--headless-render" => o.png = value(args, i)?
+            "--insert-image" => o.images.push(value(args, i)?)
+            "--export-png" => o.export_png = value(args, i)?
+            "--export-svg" => o.export_svg = value(args, i)?
+            "--scale" => {
+                let k = number(args, i)?
+                if k > 3 { fail BadUsage { why: "--scale is 1, 2 or 3" } }
+                o.scale = k.to_u32()
+            }
+            "--run" => {
+                let found = search_commands(value(args, i)?)
+                if found.is_empty() { fail BadUsage { why: "no such command: ${args[i]}" } }
+                o.commands.push(found[0].action)
+            }
+            "--frames" => o.frames = number(args, i)?
+            "--width" => o.w = number(args, i)?.to_f32()
+            "--height" => o.h = number(args, i)?.to_f32()
+            _ => fail BadUsage { why: "unknown option: $arg" }
+        }
+        i += 1
+    }
+    o
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.os.Libc, MacSys } {
+        let o = try { parse_options(std.os.args())? } catch {
+            BadUsage { why } => {
+                std.sys.Stdio.eprintln("blood-draw: $why\n$USAGE")
+                return 64u8
+            }
+        }
+        run(o)
+    }
+}
+
+priv fn tokens(t: Theme) -> ui.tokens.Theme { if t is .Dark { .Dark } else { .Light } }
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill()) { v =>
+        draw_board(a, mut v)
+        draw_chrome(a, mut v)
+    }
+}
+
+pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.handle(msg)
+    if std.mem.replace(mut a.focus, .None) is .Some(f) { cmds.focus(f.id()) }
+    if a.clock_runs && a.toast_serial != a.toast_timed {
+        a.toast_timed = a.toast_serial
+        // Longer texts stay longer.
+        cmds.after(std.time.millis(1800 + 40 * a.toast.len().to_i64()), .ToastOver(a.toast_serial))
+    }
+    cmds
+}
+
+/// The app as it starts, before files are read and before the window has a say.
+pub fn start(o: Options) -> App {
+    let a = App { w: o.w, h: o.h, mac: std.os.target() is .MacOs, density: if o.retina { 2.0 } else { 1.0 } }
+    if o.dark { a.ed.prefs.theme = .Dark }
+    if o.demo {
+        a.ed.doc = demo_doc()
+        a.welcome = false
+        a.act(.ZoomFit)
+    }
+    a.replan()
+    a
+}
+
+/// Starts with the user's own settings. What the command line says goes first.
+pub fn App.use_settings(mut a: App, move p: UserPrefs, o: Options) {
+    a.take_prefs(p)
+    if o.dark { a.ed.prefs.theme = .Dark }
+    if a.ed.prefs.zen_mode { a.say("Zen mode on. Press ${zen_chord().label(a.mac)} to leave") }
+    a.replan()
+}
+
+/// Reads the files named on the command line and runs its commands. Returns false when a file failed.
+priv fn prepare(mut a: App, o: Options) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let ok = true
+    let steps: Vec<Request> = []
+    if !o.open.is_empty() { steps.push(.OpenBoard(o.open.clone())) }
+    for path in o.images { steps.push(.LoadImage { path: path.clone(), replace: false }) }
+    for r in move steps {
+        let _ = a.work(move r)
+        if std.mem.replace(mut a.failed, false) {
+            std.sys.Stdio.eprintln("blood-draw: ${a.toast}")
+            ok = false
+        }
+    }
+    for c in o.commands { a.act(c) }
+    a.replan()
+    ok
+}
+
+/// Writes the exports asked for on the command line.
+priv fn export_files(mut a: App, o: Options) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let ok = true
+    for (path, format) in [(o.export_png.clone(), ExportFormat.Png), (o.export_svg.clone(), ExportFormat.Svg)] {
+        if path.is_empty() { continue }
+        a.export = ExportSpec { format, scale: o.scale, paper: !o.transparent }
+        a.failed = false
+        if a.sheet().is_none() { a.fail_with("There is nothing to export") } else if a.work(.Export(path.clone())) is .Some(_) { a.save_png(path) }
+        std.sys.Stdio.eprintln("blood-draw: ${a.toast}")
+        ok = ok && !a.failed
+    }
+    ok
+}
+
+pub fn run(o: Options) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, MacSys } {
+    let headless = !o.png.is_empty()
+    let exports = !o.export_png.is_empty() || !o.export_svg.is_empty()
+    let app = start(o)
+    // A render for a file or a test looks the same for everyone, so it leaves the settings alone.
+    if !headless && !exports && config_folder() is .Some(folder) { app.use_settings(read_prefs(folder), o) }
+    let ok = prepare(mut app, o)
+    // Without a window nobody reads the message on the board.
+    if !ok && (headless || exports) { return 5u8 }
+    if exports {
+        if !export_files(mut app, o) { return 4u8 }
+        if !headless { return 0u8 }
+    }
+    let mode: ui.SurfaceMode = if headless { .Headless { scale: if o.retina { .Retina2x } else { .Scale1x } } } else { .Standard { min_w_pt: 760.0, min_h_pt: 520.0 } }
+    let sh = ui.Window.open(o.w, o.h, app.title(), tokens(app.ed.prefs.theme), mode)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("blood-draw: could not open a window")
+        return 2u8
+    }
+    defer sh.close()
+    app.fonts = prepare_fonts()
+    app.faces = load_faces(mut sh, app.fonts)
+    if !app.faces.complete() { app.fail_with("Some fonts could not be unpacked, so text can look different here") }
+    let w = ui.Scene.open<Msg>(256, o.w, o.h)
+    if headless { return render_png(mut app, mut sh, mut w, o) }
+    // Only a plain start offers what a crash left behind. A start with a file is about that file.
+    let plain = o.open.is_empty() && o.images.is_empty() && !o.demo
+    let keeper = match cache_folder() { .Some(folder) => claim_recovery(folder, plain), .None => Keeper {} }
+    if plain { app.offer_recovered(keeper.left_behind()) }
+    let outside = Outside { own_browser: std.sys.Env.var("BLOOD_DRAW_FILE_BROWSER") is .Some(_), cache: cache_folder(), config: config_folder(), keeper, saved_prefs: app.user_prefs() }
+    attach_mac()
+    run_window(mut app, mut sh, mut w, mut outside)
+    MacSys.detach()
+    outside.save_prefs(app)
+    outside.end(app)
+    0u8
+}
+
+/// Stops an open dialog program and removes the recovery file when nothing in it is still needed.
+pub fn Outside.end(move x: Outside, a: App) needs { std.sys.Fs, std.sys.Process } {
+    for child in move x.dialog { child.abort() }
+    x.keeper.close(a)
+}
+
+/// Asks about a drawing that was not saved when the program ended.
+pub fn App.offer_recovered(mut a: App, move board: Option<Board>) {
+    if board.is_none() { return }
+    a.recovered = board
+    a.overlay = .Restore
+    a.replan()
+}
+
+/// What the loop keeps besides the app.
+pub struct Outside {
+    /// A dialog program that is still open, and what it was opened for.
+    dialog: Vec<std.sys.IoChild> = []
+    job: FileJob = .Open
+    /// Uses the app's own file browser even where the system has a dialog.
+    own_browser: bool = false
+    /// The user's folders for files that can be made again and for settings.
+    cache: Option<str> = .None
+    config: Option<str> = .None
+    keeper: Keeper = Keeper {}
+    /// The settings as they are in their file.
+    saved_prefs: UserPrefs = UserPrefs {}
+    prefs_plan: u64 = 0
+    hover: Hover = Hover {}
+    /// The window asked to close and the app has not answered yet.
+    closing: bool = false
+    focused: bool = true
+    /// What the input method was told last.
+    ime: Option<ui.ImeCursor> = .None
+}
+
+/// Writes the settings when one of them changed.
+pub fn Outside.save_prefs(mut x: Outside, a: App) needs { std.sys.Fs } {
+    if x.prefs_plan == a.plans { return }
+    x.prefs_plan = a.plans
+    let now = a.user_prefs()
+    if now == x.saved_prefs { return }
+    if x.config is .Some(folder) { let _ = write_prefs(folder, now) }
+    x.saved_prefs = now
+}
+
+/// How far the scrolling panels are scrolled, for the marks at their edges. Returns whether that changed.
+pub fn App.measure_scroll(mut a: App, w: ui.Scene<Msg>) -> bool {
+    let panel = cue_of(w, ui.key("root").child("inspector").child("card").child("body"))
+    let menu = cue_of(w, ui.key("root").child("modal").child("frame").child("card").child("body"))
+    if panel == a.panel_scroll && menu == a.menu_scroll { return false }
+    a.panel_scroll = panel
+    a.menu_scroll = menu
+    true
+}
+
+priv fn cue_of(w: ui.Scene<Msg>, id: ui.Id) -> ScrollCue { match w.scroll_range_of(id) { .Some(r) => ScrollCue { at: w.scroll_of(id), most: r.most }, .None => ScrollCue {} } }
+
+/// Loads the images the board shows, and lets a message about them have its timer.
+priv fn show_images(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>) needs { ui.WindowHost } {
+    if load_textures(mut app, mut sh).changed { w.invalidate() }
+    if app.clock_runs && app.toast_serial != app.toast_timed { ui.dispatch_with(mut w, mut app, .Refresh, draw, on) }
+}
+
+priv fn run_window(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut outside: Outside) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, MacSys } {
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.5 }
+    let theme = app.ed.prefs.theme
+    let cursor = ui.PointerCursor.Default
+    let title = app.title()
+    app.clock_runs = false
+    ui.dispatch_with(mut w, mut app, .Start, draw, on)
+    loop {
+        // The scene knows the window's size only after it has taken the resize events.
+        let size = w.vp()
+        let px = sh.pixel_size()
+        let density = if size.w > 0.0 && px.w > 0 { px.w.to_f32() / size.w } else { app.density }
+        if size.w > 0.0 && (app.resize(size.w, size.h) || density != app.density) {
+            app.density = density
+            app.replan()
+            w.invalidate()
+        }
+        for m in move mac_messages() { ui.dispatch_with(mut w, mut app, move m, draw, on) }
+        serve(mut app, mut sh, mut w, mut outside)
+        // A paste or a save that was asked for before the close button counts first.
+        if outside.closing {
+            outside.closing = false
+            ui.dispatch_with(mut w, mut app, .Do(.Quit), draw, on)
+        }
+        if app.exit_approved { break }
+        let now = std.sys.Clock.now()
+        outside.keeper.tick(app, now)
+        outside.save_prefs(app)
+        show_images(mut app, mut sh, mut w)
+        if outside.hover.tick(mut app, w, now) { w.invalidate() }
+        if app.ed.prefs.theme != theme {
+            theme = app.ed.prefs.theme
+            let _ = sh.set_theme(tokens(theme))
+        }
+        if app.cursor.shape() != cursor {
+            cursor = app.cursor.shape()
+            let _ = sh.set_cursor(cursor)
+        }
+        let named = app.title()
+        if named != title {
+            title = named
+            let _ = sh.set_title(title)
+        }
+        // The input method leaves the board before another field can take it, and comes back once
+        // the frame with the caret is on the screen.
+        let ime = if outside.focused && !app.ime_restart { app.ime_cursor() } else { Option<ui.ImeCursor>.None }
+        if ime.is_none() && outside.ime.is_some() {
+            let _ = sh.set_ime_cursor(ui.ImeCursor.inactive())
+            outside.ime = .None
+        }
+        app.ime_restart = false
+        let kind = w.step_host_with(app, mut sh, draw)
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() { let _ = sh.present(mut w, kind, w.wants_frame()) }
+        if app.measure_scroll(w) { w.invalidate() }
+        if ime is .Some(c) && !same_caret(outside.ime, c) {
+            let _ = sh.set_ime_cursor(c)
+            outside.ime = .Some(c)
+        }
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+            sh.poll_window(12u64, mut into, mut w, text)
+        }
+        app.clock_runs = true
+        let ended = for i in 0..n {
+            let e = ev.get(i)
+            if outside.takes(mut app, e) { continue }
+            if !ui.engine.route_event_step_with(mut sh, e, mut w, mut app, draw, on) { break true }
+        } else { false }
+        if ended { break }
+    }
+}
+
+priv fn same_caret(old: Option<ui.ImeCursor>, c: ui.ImeCursor) -> bool {
+    let .Some(o) = old else { return false }
+    o.x == c.x && o.y == c.y && o.h == c.h && o.sel_start == c.sel_start && o.sel_end == c.sel_end
+}
+
+/// Looks at an event before the scene gets it. A request to close is kept back, because the scene
+/// would end the window at once. Returns whether the event ends here.
+pub fn Outside.takes(mut x: Outside, mut app: App, e: ui.engine.HostEvent) -> bool {
+    if e.kind == ui.engine.EV_QUIT {
+        x.closing = true
+        return true
+    }
+    if hides_tip(e.kind) { x.hover.quiet = true }
+    if e.kind == ui.engine.EV_FOCUS { x.focused = true }
+    if e.kind == ui.engine.EV_BLUR {
+        x.focused = false
+        app.over_board = false
+        app.space_held = false
+    }
+    false
+}
+
+/// Does what the app asked for since the last step, and collects the answer of an open dialog.
+priv fn serve(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut outside: Outside) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if (try outside.dialog.pop()).ok() is .Some(child) {
+        let ended = match try child.try_wait() { .Ok(e) => e.is_some(), .Err(_) => true }
+        if !ended { outside.dialog.push(child) } else {
+            app.answer(outside.job, finish_dialog(move child))
+            ui.dispatch_with(mut w, mut app, .Refresh, draw, on)
+        }
+    }
+    // A request can lead to another one, such as a dialog to a file to read.
+    while !app.requests.is_empty() {
+        let work: Vec<Request> = []
+        std.mem.swap(mut work, mut app.requests)
+        for r in move work { serve_one(mut app, mut sh, mut w, mut outside, move r) }
+        ui.dispatch_with(mut w, mut app, .Refresh, draw, on)
+    }
+}
+
+priv fn serve_one(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut outside: Outside, move r: Request) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    // Copied elements are text on the clipboard, and they come before a picture of them.
+    if r is .Paste { at } {
+        let text = sh.clipboard_read() ?? ""
+        if app.own_copy_counts(text) || app.take_clip(text, outside.cache) {
+            ui.dispatch_with(mut w, mut app, .PasteOwn(at), draw, on)
+            return
+        }
+    }
+    let .Some(left) = app.work(move r) else { return }
+    match move left {
+        .CopyText(text) => {
+            let _ = sh.clipboard_write(text)
+            app.clip_lost = false
+        }
+        .CopyElements => {
+            let sent = match app.clip_text(outside.cache) { .Some(text) => sh.clipboard_write(text), .None => false }
+            app.clip_lost = !sent
+            if !sent { app.clip_seen = clip_mark(sh.clipboard_read() ?? "") }
+        }
+        .PasteText => if sh.clipboard_read() is .Some(text) { ui.dispatch_with(mut w, mut app, .PasteText { text: words_of_clip(text, outside.cache), at: Pt {} }, draw, on) }
+        .Paste { at } => {
+            let text = sh.clipboard_read() ?? ""
+            let tagged = text.starts_with(CLIP_TAG)
+            ui.dispatch_with(mut w, mut app, if text.is_empty() || tagged { .PasteOwn(at) } else { .PasteText { text, at } }, draw, on)
+        }
+        .Export(path) => app.save_png(path)
+        .CopyPng => app.copy_png()
+        .Ask(job) => app.ask(job, mut sh, mut outside)
+        _ => ()
+    }
+}
+
+/// Shows the system's file dialog for `job`, or the app's own browser when there is none.
+pub fn App.ask(mut a: App, job: FileJob, mut sh: ui.Window, mut outside: Outside) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !outside.dialog.is_empty() {
+        // What waited for this dialog would otherwise go on after a later, unrelated save.
+        a.after = .None
+        a.say("Finish the open file window first")
+        return
+    }
+    if outside.own_browser {
+        a.open_picker(job)
+        return
+    }
+    let name = if job.saves() { a.suggested_name(job) } else { "" }
+    let folder = a.start_folder(job)
+    if dialog_command(job, folder, name) is .Some(c) && start_dialog(c) is .Some(child) {
+        outside.job = job
+        outside.dialog.push(child)
+        return
+    }
+    if !a.mac {
+        a.answer(job, .Unavailable)
+        return
+    }
+    let picked = ask_mac(job, folder, name)
+    // The Mac panel leaves the window without the keyboard, so it is made the key window again.
+    sh.set_visible(true)
+    a.answer(job, picked)
+    if a.overlay is .None { a.focus = .Some(.Board) }
+}
+
+/// Goes on after a system dialog. Without a file to save to, nothing that waited for the save
+/// goes on. The app's own browser takes it over when there is no dialog.
+pub fn App.answer(mut a: App, job: FileJob, move picked: Picked) {
+    if !(job is .SaveAs) { a.after = .None }
+    match move picked {
+        .Paths(paths) => a.use_paths(job, paths)
+        .Cancelled => a.after = .None
+        .Unavailable => a.open_picker(job)
+    }
+}
+
+/// The nearest shape the host offers. The handles and the eraser ring show the rest on the board.
+pub fn Cursor.shape(c: Cursor) -> ui.PointerCursor {
+    match c {
+        .Default | .Crosshair | .ResizeDiagonal => .Default
+        .Grab | .Grabbing | .Move | .Rotate => .Pointer
+        .ResizeEW => .ResizeEW
+        .ResizeNS => .ResizeNS
+        .Text => .Text
+    }
+}
+
+priv fn render_png(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, o: Options) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let now: u64 = 500000000
+    let outside = Outside { own_browser: true }
+    for _ in 0..std.num.max(o.frames, 3) {
+        w.input_with(mut app, .Tick { now_ns: now }, draw, on)
+        now += 16666667
+        serve(mut app, mut sh, mut w, mut outside)
+        if load_textures(mut app, mut sh).changed { w.invalidate() }
+        let kind = w.step_host_with(app, mut sh, draw)
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, w.wants_frame()) }
+        if app.measure_scroll(w) { w.invalidate() }
+    }
+    outside.end(app)
+    let .Some(shot) = read_frame(sh) else {
+        std.sys.Stdio.eprintln("blood-draw: the renderer gave no pixels")
+        return 3u8
+    }
+    try {
+        let png = image.png_encode(shot)?
+        std.sys.Fs.write(o.png, png)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("blood-draw: could not write $path")
+            return 4u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("blood-draw: could not encode the PNG")
+            return 4u8
+        }
+    }
+    0u8
+}

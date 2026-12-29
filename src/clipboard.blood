@@ -1,0 +1,94 @@
+/// Copied elements as text on the system clipboard, so they can be pasted into another window.
+namespace blood_draw
+
+/// Marks clipboard text that holds elements and not words.
+pub const CLIP_TAG: str = "BLOOD_DRAW_CLIPBOARD_V1:"
+
+/// The largest text that goes onto the clipboard itself. Linux hands out 4 MiB at most, so
+/// larger copies, such as photos, go through a file in the cache folder.
+priv const CLIP_ROOM: u64 = 3500000
+
+/// Stands in the clipboard text for a copy that is in a file.
+@derive(std.Json)
+priv struct ClipNote { pub file: str = "" }
+
+priv fn clip_digest(text: [u8]) -> str {
+    let digest = std.enc.hex_32(std.hash.blake3(text))
+    digest[0..16].clone()
+}
+
+priv fn clip_file(folder: str, name: str) -> str { "$folder/clip-$name.bdraw" }
+
+/// The clipboard text for the copied elements and their images, or none when they are too large
+/// and cannot be put into a file.
+pub fn App.clip_text(mut a: App, folder: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let whole = encode_board(Doc { elements: a.ed.clipboard.clone() }, a.ed.prefs, Camera {}, a.assets)
+    a.clip_id = clip_digest(std.bytes.of_str(whole))
+    if whole.len() <= CLIP_ROOM { return .Some("$CLIP_TAG$whole") }
+    let .Some(dir) = folder else { return .None }
+    // The clipboard holds one copy, so the files of older ones are of no use.
+    for x in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if x.name.starts_with("clip-") && x.name.ends_with(".bdraw") { let _ = (try std.sys.Fs.remove("$dir/${x.name}")).ok() }
+    }
+    let made = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(clip_file(dir, a.clip_id), std.bytes.of_str(whole))?
+    }
+    if (move made).ok().is_none() { return .None }
+    .Some("$CLIP_TAG${std.json.encode(ClipNote { file: a.clip_id.clone() })}")
+}
+
+priv fn is_digest(name: str) -> bool {
+    if name.len() != 16 { return false }
+    for b in std.bytes.of_str(name) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+/// The board inside clipboard text. None when the text is not from Blood Draw or is damaged.
+priv fn read_clip(text: str, folder: Option<str>) -> Option<(str, Board)> needs { std.sys.Fs } {
+    if !text.starts_with(CLIP_TAG) { return .None }
+    let body = std.bytes.of_str(text[CLIP_TAG.len()..text.len()])
+    let note = (try std.json.decode_bytes<ClipNote>(body)).ok() ?? ClipNote {}
+    if note.file.is_empty() {
+        let .Some(board) = (try decode_board(body)).ok() else { return .None }
+        return .Some((clip_digest(body), move board))
+    }
+    let .Some(dir) = folder else { return .None }
+    if !is_digest(note.file) { return .None }
+    let .Some(raw) = (try std.sys.Fs.read_regular_bounded(clip_file(dir, note.file), MAX_BOARD_BYTES)).ok() else { return .None }
+    if clip_digest(raw) != note.file { return .None }
+    let .Some(board) = (try decode_board(raw)).ok() else { return .None }
+    .Some((note.file, move board))
+}
+
+/// Names what the system clipboard holds, with `text` as its text, so a later copy is noticed.
+priv fn clip_mark(text: str) -> str needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !text.is_empty() { return text.clone() }
+    match clipboard_image() { .File(path) => "file $path", .Png(png) => "png ${clip_digest(png)}", .None => "" }
+}
+
+/// Whether the last copy, which the system clipboard did not take, is still the newest one. It is
+/// not when something else is on the clipboard since then.
+pub fn App.own_copy_counts(mut a: App, text: str) -> bool needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if a.clip_lost && clip_mark(text) != a.clip_seen { a.clip_lost = false }
+    a.clip_lost
+}
+
+/// Takes elements from clipboard text. Returns false when the text holds none.
+pub fn App.take_clip(mut a: App, text: str, folder: Option<str>) -> bool needs { std.sys.Fs } {
+    let .Some((id, board)) = read_clip(text, folder) else { return false }
+    // The same copy again, so the pastes go on stepping aside.
+    if id == a.clip_id && !a.ed.clipboard.is_empty() { return true }
+    a.clip_id = id
+    a.ed.clipboard = move board.doc.elements
+    a.ed.paste_at = .None
+    for x in move board.assets.assets { a.assets.adopt(move x) }
+    !a.ed.clipboard.is_empty()
+}
+
+/// The words of copied elements, for a paste into a text. Other text stays as it is.
+pub fn words_of_clip(text: str, folder: Option<str>) -> str needs { std.sys.Fs } {
+    if !text.starts_with(CLIP_TAG) { return text.clone() }
+    let .Some((_id, board)) = read_clip(text, folder) else { return "" }
+    std.text.join([e.text.clone() for e in board.doc.elements if !e.text.is_empty()], "\n")
+}

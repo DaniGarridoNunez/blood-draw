@@ -1,0 +1,271 @@
+/// Reads `.excalidraw` files. Unknown or missing values fall back to defaults instead of failing,
+/// because files come from many versions and tools.
+namespace blood_draw
+
+priv fn num(n: std.json.DocNode, key: str, other: f64) -> f64 {
+    let .Some(v) = n.get(key) else { return other }
+    v.as_f64() ?? other
+}
+
+priv fn text_of(n: std.json.DocNode, key: str) -> str {
+    let .Some(v) = n.get(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn flag(n: std.json.DocNode, key: str) -> bool {
+    let .Some(v) = n.get(key) else { return false }
+    v.as_bool() ?? false
+}
+
+/// `#rgb`, `#rrggbb` or `#rrggbbaa`. `transparent` and anything else give none.
+pub fn parse_color(s: str) -> Option<u32> {
+    if !s.starts_with("#") { return .None }
+    let out: u32 = 0
+    let digits: u64 = 0
+    for i in 1..s.len() {
+        let .Some(d) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        if digits < 6 { out = out * 16 + d.to_u32() }
+        digits += 1
+    }
+    match digits {
+        3 | 4 => {
+            let v = if digits == 4 { out / 16 } else { out }
+            .Some(((v >> 8) & 15) * 0x110000 + ((v >> 4) & 15) * 0x1100 + (v & 15) * 0x11)
+        }
+        6 | 8 => .Some(out)
+        _ => .None
+    }
+}
+
+priv fn import_look(n: std.json.DocNode) -> Look {
+    let fill = parse_color(text_of(n, "backgroundColor"))
+    let width = num(n, "strokeWidth", 2.0)
+    let rough = num(n, "roughness", 1.0)
+    let round = match n.get("roundness") { .Some(r) => !r.is_null(), .None => text_of(n, "strokeSharpness") == "round" }
+    Look {
+        // This app has no invisible outline, so one takes the color of the fill.
+        stroke_color: parse_color(text_of(n, "strokeColor")) ?? fill ?? 0x1E1E1E
+        fill_color: fill
+        fill_style: match text_of(n, "fillStyle") { "solid" => .Solid, "cross-hatch" => .CrossHatch, _ => .Hachure }
+        stroke_width: if width < 1.5 { .Thin } else if width < 3.0 { .Medium } else { .Bold }
+        stroke_style: match text_of(n, "strokeStyle") { "dashed" => .Dashed, "dotted" => .Dotted, _ => .Solid }
+        roughness: if rough < 0.5 { .Architect } else if rough < 1.5 { .Artist } else { .Cartoonist }
+        edges: if round { .Round } else { .Sharp }
+        opacity: num(n, "opacity", 100.0).to_f32() / 100.0
+        start_head: import_head(n, "startArrowhead")
+        end_head: import_head(n, "endArrowhead")
+    }
+}
+
+priv fn import_head(n: std.json.DocNode, key: str) -> Head {
+    match text_of(n, key) {
+        "" => .None
+        "arrow" => .Arrow
+        "dot" | "circle" | "circle_outline" => .Dot
+        "bar" => .Bar
+        _ => .Triangle
+    }
+}
+
+/// Copies the font settings of an Excalidraw text element into `l`.
+priv fn import_font(n: std.json.DocNode, mut l: Look) {
+    l.font_size = num(n, "fontSize", 20.0).to_f32()
+    l.font_family = match num(n, "fontFamily", 1.0).to_u64() { 2 | 6 | 7 | 9 => .Normal, 3 | 8 => .Code, _ => .Hand }
+    l.text_align = match text_of(n, "textAlign") { "center" => .Center, "right" => .Right, _ => .Left }
+}
+
+/// The shown part of a cropped picture. Excalidraw counts it in pixels of the file.
+priv fn import_crop(n: std.json.DocNode) -> Option<Crop> {
+    let .Some(c) = n.get("crop") else { return .None }
+    let (w, h) = (num(c, "naturalWidth", 0.0), num(c, "naturalHeight", 0.0))
+    if !(w > 0.0 && h > 0.0) { return .None }
+    let x = std.f64.clamp(num(c, "x", 0.0) / w, 0.0, 1.0)
+    let y = std.f64.clamp(num(c, "y", 0.0) / h, 0.0, 1.0)
+    let part = Crop { x: x.to_f32(), y: y.to_f32(), w: std.f64.min(num(c, "width", w) / w, 1.0 - x).to_f32(), h: std.f64.min(num(c, "height", h) / h, 1.0 - y).to_f32() }
+    let whole = part.w >= 0.9999 && part.h >= 0.9999
+    if whole || !(part.w > 0.0 && part.h > 0.0) { .None } else { .Some(part) }
+}
+
+priv fn import_kind(name: str) -> Option<ElementKind> {
+    match name {
+        "rectangle" | "embeddable" | "iframe" => .Some(.Rectangle)
+        "diamond" => .Some(.Diamond)
+        "ellipse" => .Some(.Ellipse)
+        "arrow" => .Some(.Arrow)
+        "line" => .Some(.Line)
+        "freedraw" | "draw" => .Some(.Freedraw)
+        "text" => .Some(.Text)
+        "frame" | "magicframe" => .Some(.Frame)
+        "image" => .Some(.Image)
+        _ => .None
+    }
+}
+
+/// The bytes of a `data:image/png;base64,...` address.
+priv fn data_uri_bytes(uri: [u8]) -> Option<Vec<u8>> {
+    let .Some(comma) = std.bytes.find_byte_opt(uri, ',') else { return .None }
+    let head = uri[0..comma]
+    if comma > 200 || !(std.text.from_utf8_slice(head) ?? "").ends_with(";base64") { return .None }
+    (try read_base64(uri[comma + 1..uri.len])).ok()
+}
+
+/// The file name shown for an imported image. Excalidraw does not keep the original one.
+priv fn import_name(count: u64, bytes: [u8]) -> str {
+    let kind = match try image.inspect(bytes, image_caps()) {
+        .Ok(h) => match h.format { .Jpeg => "jpg", f => f.mime().replace("image/", "").replace("x-", "") }
+        .Err(_) => "img"
+    }
+    "image-${count + 1}.$kind"
+}
+
+pub fn import_excalidraw(bytes: [u8]) -> Board fails { BoardProblem } {
+    let json = match try std.json.Doc.parse_bytes(bytes) { .Ok(d) => d, .Err(_) => fail .Damaged }
+    let root = json.root()
+    let .Some(items) = root.get("elements") else { fail .NotABoard }
+    let out = Board {}
+
+    let files: Map<str, u64> = Map.new()
+    if root.get("files") is .Some(all) {
+        let it = all.fields()
+        while it.next(all) is .Some(f) {
+            let .Some(uri) = f.value.get("dataURL") else { continue }
+            let .Some(raw) = data_uri_bytes(uri.as_str_bytes() ?? []) else { continue }
+            let name = import_name(out.assets.assets.len(), raw)
+            if (try out.assets.add(name, move raw)).ok() is .Some(id) { files.insert(f.key_str(), id) }
+        }
+    }
+
+    // Ids and groups are names in the file and numbers here.
+    let ids: Map<str, u64> = Map.new()
+    let groups: Map<str, u64> = Map.new()
+    let labels: Vec<std.json.DocNode> = []
+    let it = items.elems()
+    while it.next(items) is .Some(n) {
+        if flag(n, "isDeleted") { continue }
+        let named = text_of(n, "type")
+        let .Some(kind) = import_kind(named) else {
+            out.miss(if named.is_empty() { "item without a type" } else { clip_name(named, 30) })
+            continue
+        }
+        // Shown as a plain box and as upright text.
+        if named == "embeddable" || named == "iframe" { out.miss("embedded page") }
+        if kind is .Text && num(n, "angle", 0.0) != 0.0 { out.miss("rotated text") }
+        if kind is .Text && !text_of(n, "containerId").is_empty() {
+            labels.push(n)
+            continue
+        }
+        // A box that shows nothing itself is only there to hold its text.
+        if kind.is_shape() && is_clear(n, "strokeColor") && is_clear(n, "backgroundColor") { continue }
+        let e = import_element(n, kind)
+        if n.get("groupIds") is .Some(own) && own.len() > 0 && own.at(own.len() - 1) is .Some(g) {
+            let name = g.as_str() ?? ""
+            if !groups.contains(name) { groups.insert(name.clone(), groups.len() + 1) }
+            e.group_id = groups.lookup(name)
+        }
+        if kind is .Image {
+            e.image_asset_id = files.lookup(text_of(n, "fileId"))
+            if e.image_asset_id.is_none() { out.skipped += 1 }
+        }
+        ids.insert(text_of(n, "id"), out.doc.add(e))
+    }
+
+    for n in labels { out.import_label(n, ids) }
+
+    // Bindings can point forward, so they wait for every id.
+    it = items.elems()
+    while it.next(items) is .Some(n) {
+        let .Some(id) = ids.lookup(text_of(n, "id")) else { continue }
+        let .Some(i) = out.doc.index_of(id) else { continue }
+        if !(out.doc.elements[i].kind is .Arrow) { continue }
+        for (key, start) in [("startBinding", true), ("endBinding", false)] {
+            let .Some(b) = n.get(key) else { continue }
+            let to = ids.lookup(text_of(b, "elementId"))
+            if start { out.doc.elements[i].start_binding = to } else { out.doc.elements[i].end_binding = to }
+        }
+    }
+
+    if root.get("appState") is .Some(state) {
+        out.prefs.grid_visible = flag(state, "gridModeEnabled") || num(state, "gridSize", 0.0) > 0.0 || out.prefs.grid_visible
+        // The file names the light color; the dark theme has its own list in the same order.
+        if parse_color(text_of(state, "viewBackgroundColor")) is .Some(c) {
+            for i in 0..5 { if BACKGROUNDS_LIGHT[i] == c { out.prefs.bg = CanvasBg { light: i, dark: i } } }
+        }
+    }
+    out.doc.repair()
+    out
+}
+
+/// Whether a color is written down and says transparent.
+priv fn is_clear(n: std.json.DocNode, key: str) -> bool { text_of(n, key) == "transparent" }
+
+/// Counts something in the file that the board has no equal for.
+priv fn Board.miss(mut b: Board, name: str) {
+    for i in 0..b.unknown.len() {
+        if b.unknown[i].0 == name {
+            b.unknown[i].1 += 1
+            return
+        }
+    }
+    b.unknown.push((name.clone(), 1))
+}
+
+/// Puts a bound text into its shape or onto its line.
+priv fn Board.import_label(mut b: Board, n: std.json.DocNode, ids: Map<str, u64>) {
+    let text = text_of(n, "originalText")
+    if text.is_empty() { text = text_of(n, "text") }
+    let home: Option<u64> = match ids.lookup(text_of(n, "containerId")) { .Some(id) => b.doc.index_of(id), .None => .None }
+    if home is .Some(i) && (b.doc.elements[i].kind.is_shape() || b.doc.elements[i].kind.is_linear()) {
+        let color = parse_color(text_of(n, "strokeColor"))
+        b.doc.elements[i].text = text
+        b.doc.elements[i].text_color = if color == .Some(b.doc.elements[i].look.stroke_color) { .None } else { color }
+        b.doc.elements[i].vertical_align = match text_of(n, "verticalAlign") { "top" => .Top, "bottom" => .Bottom, _ => .Middle }
+        import_font(n, mut b.doc.elements[i].look)
+        return
+    }
+    let _ = b.doc.add(import_element(n, .Text))
+}
+
+priv fn import_element(n: std.json.DocNode, kind: ElementKind) -> Element {
+    let e = Element {
+        kind
+        x: num(n, "x", 0.0).to_f32()
+        y: num(n, "y", 0.0).to_f32()
+        w: num(n, "width", 0.0).to_f32()
+        h: num(n, "height", 0.0).to_f32()
+        angle: num(n, "angle", 0.0).to_f32()
+        seed: num(n, "seed", 1.0).to_u64()
+        look: import_look(n)
+        locked: flag(n, "locked")
+    }
+    if kind.has_points() {
+        let pts: Vec<Pt> = []
+        if n.get("points") is .Some(all) {
+            let it = all.elems()
+            while it.next(all) is .Some(p) {
+                let x = match p.at(0) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                let y = match p.at(1) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                pts.push(pt(e.x + x.to_f32(), e.y + y.to_f32()))
+            }
+        }
+        if !pts.is_empty() { e.set_world_points(pts) }
+    }
+    if kind is .Text {
+        e.text = text_of(n, "text")
+        import_font(n, mut e.look)
+        // A text with a width of its own keeps it. Its `text` has the line ends of the wrap in it.
+        if n.get("autoResize") is .Some(auto) && auto.as_bool() == .Some(false) {
+            e.wrap_width = e.w
+            let whole = text_of(n, "originalText")
+            if !whole.is_empty() { e.text = whole }
+        }
+        e.angle = 0.0
+        e.fit_text()
+    }
+    if kind is .Frame { e.text = text_of(n, "name") }
+    if kind is .Image { e.crop = import_crop(n) }
+    if kind is .Image && n.get("scale") is .Some(k) {
+        e.flip_h = match k.at(0) { .Some(v) => (v.as_f64() ?? 1.0) < 0.0, .None => false }
+        e.flip_v = match k.at(1) { .Some(v) => (v.as_f64() ?? 1.0) < 0.0, .None => false }
+    }
+    e
+}

@@ -1,0 +1,217 @@
+/// The `.bdraw` file: JSON that holds the whole board and the original bytes of its images.
+/// Only turns boards into text and back; the caller reads and writes the files.
+namespace blood_draw
+
+pub const BOARD_VERSION: u64 = 1
+/// The largest board file that is read. Base64 makes images a third larger.
+pub const MAX_BOARD_BYTES: u64 = 1024 * 1024 * 1024
+
+/// Everything a file holds besides the images.
+@derive(std.Json)
+priv struct BoardHead {
+    @std.Json(rename: "type") pub kind: str = ""
+    pub version: u64 = 0
+    /// Only a recovery file has a name: that of the drawing it was made from.
+    pub name: str = ""
+    pub prefs: BoardPrefs = BoardPrefs {}
+    pub camera: Camera = Camera {}
+    pub next_id: u64 = 1
+    pub next_group: u64 = 1
+    pub elements: Vec<Element> = []
+}
+
+/// The settings that belong to a drawing. What belongs to the person, such as the theme and Zen
+/// mode, stays out of the file; see `UserPrefs`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BoardPrefs {
+    pub bg: CanvasBg = CanvasBg {}
+    pub grid_visible: bool = true
+    pub snap_to_grid: bool = false
+    pub smart_guides: bool = true
+}
+
+pub fn Prefs.of_board(p: Prefs) -> BoardPrefs { BoardPrefs { bg: p.bg, grid_visible: p.grid_visible, snap_to_grid: p.snap_to_grid, smart_guides: p.smart_guides } }
+
+/// Takes the settings of a drawing and leaves those of the person alone.
+pub fn Prefs.take_board(mut p: Prefs, b: BoardPrefs) {
+    p.bg = b.bg
+    p.grid_visible = b.grid_visible
+    p.snap_to_grid = b.snap_to_grid
+    p.smart_guides = b.smart_guides
+}
+
+/// The keys of one entry of `assets`. `encode_board` writes them by hand to avoid copying `data`.
+@derive(std.Json)
+priv struct AssetRecord {
+    pub id: u64
+    pub name: str = ""
+    pub mime: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub data: str = ""
+}
+
+@derive(std.Json)
+priv struct AssetList { pub assets: Vec<AssetRecord> = [] }
+
+@derive(std.Json)
+priv struct AssetHead { pub id: u64, pub name: str, pub mime: str, pub width: u32, pub height: u32 }
+
+/// A board read from a file.
+pub struct Board {
+    pub doc: Doc = Doc {}
+    pub name: str = ""
+    pub prefs: BoardPrefs = BoardPrefs {}
+    /// `.None` when the file does not say where to look.
+    pub cam: Option<Camera> = .None
+    pub assets: AssetStore = AssetStore {}
+    /// Images in the file that could not be read.
+    pub skipped: u64 = 0
+    /// Kinds of things in the file that this app cannot show, with how many there are.
+    pub unknown: Vec<(str, u64)> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum BoardProblem {
+    /// The text is not a board file at all.
+    NotABoard
+    /// The text is cut off or has a value in the wrong place.
+    Damaged
+    TooNew { version: u64 }
+}
+
+pub fn BoardProblem.text(p: BoardProblem, name: str) -> str {
+    match p {
+        .NotABoard => "$name is not a Blood Draw or Excalidraw file"
+        .Damaged => "File is damaged. $name cannot be opened"
+        .TooNew { version } => "$name needs a newer Blood Draw (file version $version)"
+    }
+}
+
+/// Appends `bytes` as standard base64 with padding.
+pub fn push_base64(mut out: str, bytes: [u8]) { std.enc.push_base64(mut out, bytes, bytes.len, .Standard) }
+
+/// Reads base64, with or without padding.
+pub fn read_base64(text: [u8]) -> Vec<u8> fails { Malformed } { std.enc.base64_decode_vec_with(text, .Standard, .Lenient)? }
+
+/// The ids of the assets that `doc` shows.
+pub fn Doc.asset_ids(d: Doc) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for e in d.elements { if e.image_asset_id is .Some(id) { let _ = out.insert(id) } }
+    out
+}
+
+pub fn encode_board(doc: Doc, prefs: Prefs, cam: Camera, assets: AssetStore, name: str = "") -> str {
+    let head = std.json.encode(BoardHead {
+        kind: "blood-draw", version: BOARD_VERSION, name: name.clone(), prefs: prefs.of_board(), camera: cam
+        next_id: doc.next_id, next_group: doc.next_group, elements: doc.elements.clone()
+    })
+    let used = doc.asset_ids()
+    let room: u64 = head.len() + 64
+    for a in assets.assets { if used.contains(a.id) { room += std.enc.base64_encoded_len(a.bytes.len(), .Standard) + a.name.len() * 6 + 160 } }
+    let out = std.text.with_capacity(room)
+    // Both objects are open while the image data goes straight into the result.
+    out.push(head[0..head.len() - 1])
+    out.push(",\"assets\":[")
+    let first = true
+    for a in assets.assets {
+        if !used.contains(a.id) { continue }
+        if !first { out.push(",") }
+        first = false
+        let own = std.json.encode(AssetHead { id: a.id, name: a.name.clone(), mime: a.format.mime(), width: a.w, height: a.h })
+        out.push(own[0..own.len() - 1])
+        out.push(",\"data\":\"")
+        push_base64(mut out, a.bytes)
+        out.push("\"}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Reads a `.bdraw` or `.excalidraw` file, told apart by what is inside.
+pub fn decode_board(bytes: [u8]) -> Board fails { BoardProblem } {
+    let probe = match try std.json.decode_bytes<BoardProbe>(bytes) {
+        .Ok(p) => p
+        .Err(_) => if was_board(bytes) { fail .Damaged } else { fail .NotABoard }
+    }
+    if probe.kind == "excalidraw" { return import_excalidraw(bytes)? }
+    if probe.kind != "blood-draw" { fail .NotABoard }
+    if probe.version > BOARD_VERSION { fail .TooNew { version: probe.version } }
+    let head = match try std.json.decode_bytes<BoardHead>(bytes) { .Ok(h) => h, .Err(_) => fail .Damaged }
+    let list = match try std.json.decode_bytes<AssetList>(bytes) { .Ok(l) => l, .Err(_) => fail .Damaged }
+    let out = Board { name: head.name, prefs: head.prefs, cam: .Some(head.camera) }
+    out.doc = Doc { elements: head.elements, next_id: head.next_id, next_group: head.next_group }
+    let ids: Map<u64, u64> = Map.new()
+    for a in list.assets {
+        let raw = (try read_base64(a.data)).ok()
+        let id: Option<u64> = match move raw { .Some(b) => (try out.assets.add(a.name, move b)).ok(), .None => .None }
+        match id { .Some(id) => ids.insert(a.id, id), .None => out.skipped += 1 }
+    }
+    // Ids come from the content, so they only differ when the file was edited.
+    for e in mut out.doc.elements { if e.image_asset_id is .Some(id) { e.image_asset_id = ids.lookup(id) } }
+    out.doc.repair()
+    if !out.cam_ok() { out.cam = .None }
+    out
+}
+
+/// Bytes at the start of a file that tell what it was meant to be.
+priv const MARK_REACH: u64 = 4096
+
+/// Whether text that is not whole JSON still starts like a drawing.
+priv fn was_board(bytes: [u8]) -> bool {
+    let head = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len, MARK_REACH)])
+    head.trim().starts_with("{") && (head.contains("\"blood-draw\"") || head.contains("\"excalidraw"))
+}
+
+/// Whether `bytes` are JSON at all. A drawing by its name that is not is damaged.
+pub fn is_json(bytes: [u8]) -> bool { (try std.json.decode_bytes<BoardProbe>(bytes)).ok().is_some() }
+
+@derive(std.Json)
+priv struct BoardProbe {
+    @std.Json(rename: "type") pub kind: str = ""
+    pub version: u64 = 0
+}
+
+priv fn Board.cam_ok(b: Board) -> bool {
+    let .Some(c) = b.cam else { return true }
+    std.f32.is_finite(c.x) && std.f32.is_finite(c.y) && c.zoom >= ZOOM_MIN && c.zoom <= ZOOM_MAX
+}
+
+/// World coordinates past this lose the precision to draw with.
+priv const WORLD_LIMIT: f32 = 10000000.0
+
+priv fn sane(v: f32) -> bool { std.f32.is_finite(v) && v.abs() <= WORLD_LIMIT }
+
+/// Makes a document from outside safe to edit: no lost numbers, no shared ids, no loose bindings.
+pub fn Doc.repair(mut d: Doc) {
+    d.elements.retain { e =>
+        sane(e.x) && sane(e.y) && sane(e.w) && sane(e.h) && std.f32.is_finite(e.angle)
+            && (!e.kind.has_points() || !e.points.is_empty()) && !e.points.any({ p => !sane(p.x) || !sane(p.y) })
+    }
+    let seen: Set<u64> = Set.new()
+    let top: u64 = 0
+    let group: u64 = 0
+    for e in d.elements { if e.id < std.u64.MAX / 2 { top = std.num.max(top, e.id) } }
+    for e in mut d.elements {
+        if e.id == 0 || e.id >= std.u64.MAX / 2 || seen.contains(e.id) {
+            top += 1
+            e.id = top
+        }
+        let _ = seen.insert(e.id)
+        if e.group_id is .Some(g) {
+            if g >= std.u64.MAX / 2 { e.group_id = .None } else { group = std.num.max(group, g) }
+        }
+        e.erasing = false
+        e.w = std.f32.max(e.w, 0.0)
+        e.h = std.f32.max(e.h, 0.0)
+        if !e.kind.can_rotate() { e.angle = 0.0 }
+        e.look.opacity = if std.f32.is_finite(e.look.opacity) { std.f32.clamp(e.look.opacity, 0.0, 1.0) } else { 1.0 }
+        e.look.font_size = if std.f32.is_finite(e.look.font_size) { std.f32.clamp(e.look.font_size, 4.0, 1000.0) } else { FONT_M }
+    }
+    for e in mut d.elements {
+        if e.start_binding is .Some(id) && !seen.contains(id) { e.start_binding = .None }
+        if e.end_binding is .Some(id) && !seen.contains(id) { e.end_binding = .None }
+    }
+    d.next_id = top + 1
+    d.next_group = group + 1
+}

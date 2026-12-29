@@ -1,0 +1,486 @@
+/// Icons drawn from strokes in a 24 by 24 box, so they stay sharp at every scale and need no files.
+namespace blood_draw
+
+@derive(Copy, Eq, Show)
+pub enum Icon {
+    Tool(Tool)
+    Lock
+    Unlock
+    Menu
+    Folder
+    Save
+    Export
+    Command
+    Search
+    Help
+    Trash
+    Minus
+    Plus
+    Fit
+    Map
+    Undo
+    Redo
+    Check
+    Sun
+    Moon
+    Close
+    Duplicate
+    Group
+    Ungroup
+    Order(ZMove)
+    Align(Align)
+    Distribute(Axis)
+    Fill(FillStyle)
+    Width(StrokeWidth)
+    Dash(StrokeDash)
+    Rough(Roughness)
+    Edges(Edges)
+    StartHead(Head)
+    EndHead(Head)
+    Family(FontFamily)
+    TextAlign(TextAlign)
+    Up
+    Down
+    File
+    Flip(Axis)
+    Quarter
+    /// One image pixel to one board unit.
+    OneToOne
+    Replace
+    Border
+    Side(bool)
+}
+
+/// Scales icon coordinates to the box it draws in.
+@derive(Copy)
+priv struct Pen { k: f32, ink: ui.Color, width: f32 = 1.6 }
+
+priv fn Pen.style(p: Pen) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: p.width * p.k, ink: p.ink, caps: ui.CAP_ROUND } }
+
+priv fn Pen.at(p: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: x * p.k, y: y * p.k } }
+
+priv fn Pen.line(p: Pen, mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32) { c.line(p.at(x0, y0), p.at(x1, y1), p.style()) }
+
+priv fn Pen.curve(p: Pen, mut c: ui.canvas.Ctx, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) {
+    c.quad_bezier(p.at(x0, y0), p.at(cx, cy), p.at(x1, y1), p.style())
+}
+
+priv fn Pen.arc(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, from: f32, to: f32) { c.arc(p.at(x, y), r * p.k, from, to, p.style()) }
+
+priv fn Pen.circle(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32) { p.arc(mut c, x, y, r, 0.0, std.f32.TAU) }
+
+priv fn Pen.dot(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, size: f32) {
+    c.line(p.at(x, y), p.at(x, y), ui.canvas.StrokeStyle { width: size * p.k, ..p.style() })
+}
+
+/// Joins the points with straight lines.
+priv fn Pen.path(p: Pen, mut c: ui.canvas.Ctx, pts: [f32]) {
+    for i in 1..pts.len() / 2 { p.line(mut c, pts[2 * i - 2], pts[2 * i - 1], pts[2 * i], pts[2 * i + 1]) }
+}
+
+/// A box with corners rounded by `r`.
+priv fn Pen.box(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let right = x + w
+    let low = y + h
+    p.line(mut c, x + r, y, right - r, y)
+    p.line(mut c, right, y + r, right, low - r)
+    p.line(mut c, right - r, low, x + r, low)
+    p.line(mut c, x, low - r, x, y + r)
+    if r <= 0.0 { return }
+    p.curve(mut c, right - r, y, right, y, right, y + r)
+    p.curve(mut c, right, low - r, right, low, right - r, low)
+    p.curve(mut c, x + r, low, x, low, x, low - r)
+    p.curve(mut c, x, y + r, x, y, x + r, y)
+}
+
+pub fn paint_icon(mut c: ui.canvas.Ctx, icon: Icon, ink: ui.Color, size: f32) {
+    let p = Pen { k: size / 24.0, ink }
+    match icon {
+        .Tool(t) => paint_tool(mut c, p, t)
+        .Lock | .Unlock => {
+            p.box(mut c, 5.0, 11.0, 14.0, 9.0, 2.0)
+            p.arc(mut c, 12.0, 8.0, 3.8, std.f32.PI, std.f32.TAU)
+            p.line(mut c, 8.2, 8.0, 8.2, 11.0)
+            if icon is .Lock { p.line(mut c, 15.8, 8.0, 15.8, 11.0) }
+            p.dot(mut c, 12.0, 15.5, 2.4)
+        }
+        .Menu => for y in [7.0f32, 12.0, 17.0] { p.line(mut c, 5.0, y, 19.0, y) }
+        .Folder => p.path(mut c, [4.0, 18.0, 4.0, 6.0, 9.0, 6.0, 11.0, 8.5, 20.0, 8.5, 20.0, 18.0, 4.0, 18.0])
+        .Save => {
+            p.path(mut c, [5.0, 5.0, 16.0, 5.0, 19.0, 8.0, 19.0, 19.0, 5.0, 19.0, 5.0, 5.0])
+            p.path(mut c, [8.0, 19.0, 8.0, 13.5, 16.0, 13.5, 16.0, 19.0])
+            p.line(mut c, 9.0, 8.5, 13.5, 8.5)
+        }
+        .Export => {
+            p.line(mut c, 12.0, 4.5, 12.0, 14.5)
+            p.path(mut c, [8.0, 10.8, 12.0, 14.8, 16.0, 10.8])
+            p.path(mut c, [5.0, 15.5, 5.0, 19.5, 19.0, 19.5, 19.0, 15.5])
+        }
+        .File => {
+            p.path(mut c, [14.0, 4.5, 6.5, 4.5, 6.5, 19.5, 17.5, 19.5, 17.5, 8.0, 14.0, 4.5, 14.0, 8.0, 17.5, 8.0])
+        }
+        .Flip(axis) => {
+            // Two triangles that mirror each other across a dashed line.
+            let turn = axis is .Vertical
+            for y in [4.0f32, 9.0, 14.0, 19.0] { if turn { p.line(mut c, y, 12.0, y + 1.5, 12.0) } else { p.line(mut c, 12.0, y, 12.0, y + 1.5) } }
+            let halves: [[f32; 8]; 2] = [[9.0, 7.0, 9.0, 17.0, 4.0, 17.0, 9.0, 7.0], [15.0, 7.0, 15.0, 17.0, 20.0, 17.0, 15.0, 7.0]]
+            for h in 0..2 {
+                let q = halves[h]
+                if turn { p.path(mut c, [q[1], q[0], q[3], q[2], q[5], q[4], q[7], q[6]]) } else { p.path(mut c, q) }
+            }
+        }
+        .Quarter => {
+            p.box(mut c, 5.0, 11.0, 9.0, 9.0, 1.2)
+            p.arc(mut c, 12.0, 11.5, 6.8, -std.f32.HALF_PI, 0.0)
+            p.path(mut c, [16.2, 9.2, 18.8, 11.8, 21.4, 9.2])
+        }
+        .OneToOne => {
+            p.path(mut c, [5.0, 9.0, 7.5, 7.0, 7.5, 17.0])
+            p.dot(mut c, 12.0, 10.0, 2.2)
+            p.dot(mut c, 12.0, 15.0, 2.2)
+            p.path(mut c, [15.5, 9.0, 18.0, 7.0, 18.0, 17.0])
+        }
+        .Replace => {
+            p.path(mut c, [15.5, 4.5, 19.0, 8.0, 15.5, 11.5])
+            p.line(mut c, 19.0, 8.0, 6.0, 8.0)
+            p.path(mut c, [8.5, 12.5, 5.0, 16.0, 8.5, 19.5])
+            p.line(mut c, 5.0, 16.0, 18.0, 16.0)
+        }
+        .Side(right) => {
+            p.box(mut c, 3.5, 5.0, 17.0, 14.0, 2.0)
+            let x = if right { 15.0 } else { 9.0 }
+            p.line(mut c, x, 5.0, x, 19.0)
+            let dx: f32 = if right { -3.0 } else { 3.0 }
+            p.path(mut c, [x + 2.0 * dx, 9.5, x + dx, 12.0, x + 2.0 * dx, 14.5])
+        }
+        .Border => {
+            p.box(mut c, 4.5, 4.5, 15.0, 15.0, 1.0)
+            p.box(mut c, 8.0, 8.0, 8.0, 8.0, 0.5)
+        }
+        .Command => {
+            p.path(mut c, [5.0, 8.0, 9.5, 12.0, 5.0, 16.0])
+            p.line(mut c, 12.0, 16.5, 19.0, 16.5)
+        }
+        .Search => {
+            p.circle(mut c, 10.5, 10.5, 5.5)
+            p.line(mut c, 14.7, 14.7, 19.5, 19.5)
+        }
+        .Help => {
+            p.arc(mut c, 12.0, 9.2, 3.4, -std.f32.PI, 0.9)
+            p.curve(mut c, 14.1, 11.9, 12.0, 13.0, 12.0, 15.0)
+            p.dot(mut c, 12.0, 18.6, 2.2)
+        }
+        .Trash => {
+            p.line(mut c, 5.0, 7.0, 19.0, 7.0)
+            p.path(mut c, [9.0, 7.0, 9.5, 4.5, 14.5, 4.5, 15.0, 7.0])
+            p.path(mut c, [6.5, 7.0, 7.5, 19.5, 16.5, 19.5, 17.5, 7.0])
+            p.line(mut c, 10.2, 10.5, 10.5, 16.0)
+            p.line(mut c, 13.8, 10.5, 13.5, 16.0)
+        }
+        .Minus => p.line(mut c, 6.0, 12.0, 18.0, 12.0)
+        .Plus => {
+            p.line(mut c, 6.0, 12.0, 18.0, 12.0)
+            p.line(mut c, 12.0, 6.0, 12.0, 18.0)
+        }
+        .Fit => {
+            p.path(mut c, [5.0, 9.0, 5.0, 5.0, 9.0, 5.0])
+            p.path(mut c, [15.0, 5.0, 19.0, 5.0, 19.0, 9.0])
+            p.path(mut c, [19.0, 15.0, 19.0, 19.0, 15.0, 19.0])
+            p.path(mut c, [9.0, 19.0, 5.0, 19.0, 5.0, 15.0])
+        }
+        .Map => {
+            p.box(mut c, 4.0, 5.0, 16.0, 14.0, 2.0)
+            p.box(mut c, 11.5, 11.5, 5.5, 4.5, 0.8)
+        }
+        .Undo => {
+            p.path(mut c, [8.5, 5.5, 4.5, 9.5, 8.5, 13.5])
+            p.line(mut c, 4.5, 9.5, 14.0, 9.5)
+            p.arc(mut c, 14.0, 14.0, 4.5, -std.f32.HALF_PI, std.f32.HALF_PI)
+            p.line(mut c, 14.0, 18.5, 9.0, 18.5)
+        }
+        .Redo => {
+            p.path(mut c, [15.5, 5.5, 19.5, 9.5, 15.5, 13.5])
+            p.line(mut c, 19.5, 9.5, 10.0, 9.5)
+            p.arc(mut c, 10.0, 14.0, 4.5, std.f32.HALF_PI, std.f32.HALF_PI + std.f32.PI)
+            p.line(mut c, 10.0, 18.5, 15.0, 18.5)
+        }
+        .Check => p.path(mut c, [5.5, 12.5, 10.0, 17.0, 18.5, 7.5])
+        .Sun => {
+            p.circle(mut c, 12.0, 12.0, 3.8)
+            for i in 0..8 {
+                let (s, k) = std.f32.sin_cos(i.to_f32() * std.f32.PI / 4.0)
+                p.line(mut c, 12.0 + 6.6 * k, 12.0 + 6.6 * s, 12.0 + 8.4 * k, 12.0 + 8.4 * s)
+            }
+        }
+        .Moon => {
+            p.arc(mut c, 12.0, 12.0, 7.4, 0.15, 4.5)
+            p.curve(mut c, 10.4, 4.8, 8.6, 14.0, 19.3, 13.1)
+        }
+        .Close => {
+            p.line(mut c, 7.0, 7.0, 17.0, 17.0)
+            p.line(mut c, 17.0, 7.0, 7.0, 17.0)
+        }
+        .Duplicate => {
+            p.box(mut c, 8.5, 8.5, 11.0, 11.0, 2.0)
+            p.path(mut c, [15.5, 5.0, 6.0, 5.0, 5.0, 6.0, 5.0, 15.5])
+        }
+        .Group | .Ungroup => {
+            for x in [5.0f32, 19.0] { for y in [5.0f32, 19.0] { p.dot(mut c, x, y, 3.4) } }
+            if icon is .Group { p.box(mut c, 5.0, 5.0, 14.0, 14.0, 0.0) }
+            p.box(mut c, 8.5, 8.5, 5.0, 5.0, 0.6)
+            p.path(mut c, [13.5, 11.0, 16.0, 11.0, 16.0, 16.0, 11.0, 16.0, 11.0, 13.5])
+        }
+        .Order(z) => paint_order(mut c, p, z)
+        .Align(a) => paint_align(mut c, p, a)
+        .Distribute(axis) => {
+            for i in 0..3 {
+                let at = 5.0 + 7.0 * i.to_f32()
+                let reach: f32 = if i == 1 { 4.0 } else { 7.0 }
+                if axis is .Horizontal { p.line(mut c, at, 12.0 - reach, at, 12.0 + reach) } else { p.line(mut c, 12.0 - reach, at, 12.0 + reach, at) }
+            }
+        }
+        .Fill(f) => {
+            p.box(mut c, 5.0, 5.0, 14.0, 14.0, 3.0)
+            match f {
+                .Solid => c.line(p.at(8.0, 12.0), p.at(16.0, 12.0), ui.canvas.StrokeStyle { width: 8.0 * p.k, ink })
+                .Hachure | .CrossHatch => {
+                    for d in [-5.0f32, 0.0, 5.0] { p.hatch(mut c, d, false) }
+                    if f is .CrossHatch { for d in [-5.0f32, 0.0, 5.0] { p.hatch(mut c, d, true) } }
+                }
+            }
+        }
+        .Width(w) => Pen { width: match w { .Thin => 1.5, .Medium => 3.0, .Bold => 5.0 }, ..p }.line(mut c, 5.0, 12.0, 19.0, 12.0)
+        .Dash(d) => match d {
+            .Solid => Pen { width: 2.0, ..p }.line(mut c, 4.5, 12.0, 19.5, 12.0)
+            .Dashed => for x in [4.5f32, 10.4, 16.3] { Pen { width: 2.0, ..p }.line(mut c, x, 12.0, x + 3.2, 12.0) }
+            .Dotted => for x in [5.0f32, 8.5, 12.0, 15.5, 19.0] { p.dot(mut c, x, 12.0, 2.2) }
+        }
+        .Rough(r) => match r {
+            .Architect => p.curve(mut c, 4.5, 15.5, 12.0, 4.0, 19.5, 15.5)
+            .Artist => {
+                p.curve(mut c, 4.5, 14.0, 7.5, 5.0, 11.0, 11.5)
+                p.curve(mut c, 11.0, 11.5, 14.5, 18.0, 19.5, 9.5)
+            }
+            .Cartoonist => {
+                p.curve(mut c, 3.5, 13.0, 6.0, 3.0, 8.5, 12.0)
+                p.curve(mut c, 8.5, 12.0, 11.0, 21.0, 13.5, 12.0)
+                p.curve(mut c, 13.5, 12.0, 16.0, 3.0, 20.5, 14.0)
+                p.curve(mut c, 4.5, 15.5, 10.0, 9.0, 19.0, 11.0)
+            }
+        }
+        .Edges(e) => {
+            if e is .Sharp { p.path(mut c, [5.0, 18.5, 5.0, 5.5, 18.5, 5.5]) } else {
+                p.line(mut c, 5.0, 18.5, 5.0, 13.5)
+                p.curve(mut c, 5.0, 13.5, 5.0, 5.5, 13.5, 5.5)
+                p.line(mut c, 13.5, 5.5, 18.5, 5.5)
+            }
+        }
+        .StartHead(h) => paint_head(mut c, p, h, true)
+        .EndHead(h) => paint_head(mut c, p, h, false)
+        .Family(f) => match f {
+            .Hand => paint_tool(mut c, p, .Freedraw)
+            .Normal => {
+                p.path(mut c, [6.0, 18.5, 12.0, 5.5, 18.0, 18.5])
+                p.line(mut c, 8.3, 14.0, 15.7, 14.0)
+            }
+            .Code => {
+                p.path(mut c, [9.0, 7.5, 4.5, 12.0, 9.0, 16.5])
+                p.path(mut c, [15.0, 7.5, 19.5, 12.0, 15.0, 16.5])
+            }
+        }
+        .TextAlign(t) => {
+            let widths: [f32; 4] = [14.0, 9.0, 14.0, 7.0]
+            for i in 0..4 {
+                let w = widths[i]
+                let x = match t { .Left => 5.0, .Center => 12.0 - w / 2.0, .Right => 19.0 - w }
+                let y = 6.0 + 4.0 * i.to_f32()
+                p.line(mut c, x, y, x + w, y)
+            }
+        }
+        .Up => p.path(mut c, [7.0, 14.5, 12.0, 9.5, 17.0, 14.5])
+        .Down => p.path(mut c, [7.0, 9.5, 12.0, 14.5, 17.0, 9.5])
+    }
+}
+
+/// One diagonal inside the fill icon's box, moved sideways by `d`; `flip` leans it the other way.
+priv fn Pen.hatch(p: Pen, mut c: ui.canvas.Ctx, d: f32, flip: bool) {
+    let q = Pen { width: 1.2, ..p }
+    let from = 12.0 - 5.5 + std.f32.max(d, 0.0)
+    let to = 12.0 + 5.5 + std.f32.min(d, 0.0)
+    let y0 = 17.5 - std.f32.max(-d, 0.0)
+    let y1 = 6.5 + std.f32.max(d, 0.0)
+    if flip { q.line(mut c, 24.0 - from, y0, 24.0 - to, y1) } else { q.line(mut c, from, y0, to, y1) }
+}
+
+priv fn paint_tool(mut c: ui.canvas.Ctx, p: Pen, t: Tool) {
+    match t {
+        .Hand => {
+            // Four fingers, a thumb and the palm.
+            p.path(mut c, [8.0, 13.0, 8.0, 7.0])
+            p.path(mut c, [11.0, 11.5, 11.0, 5.0])
+            p.path(mut c, [14.0, 11.5, 14.0, 6.0])
+            p.path(mut c, [17.0, 13.0, 17.0, 8.5])
+            p.curve(mut c, 8.0, 14.5, 5.8, 11.0, 4.6, 12.4)
+            p.curve(mut c, 4.6, 12.4, 6.5, 20.0, 12.0, 20.0)
+            p.curve(mut c, 12.0, 20.0, 17.0, 20.0, 17.0, 13.0)
+        }
+        .Select => p.path(mut c, [6.0, 4.5, 18.5, 11.5, 12.6, 13.0, 10.2, 18.8, 6.0, 4.5])
+        .Rectangle => p.box(mut c, 4.5, 6.0, 15.0, 12.0, 2.0)
+        .Diamond => p.path(mut c, [12.0, 4.0, 20.0, 12.0, 12.0, 20.0, 4.0, 12.0, 12.0, 4.0])
+        .Ellipse => p.circle(mut c, 12.0, 12.0, 7.6)
+        .Arrow => {
+            p.line(mut c, 4.5, 12.0, 19.0, 12.0)
+            p.path(mut c, [14.0, 7.0, 19.3, 12.0, 14.0, 17.0])
+        }
+        .Line => p.line(mut c, 5.0, 18.5, 19.0, 5.5)
+        .Freedraw => {
+            p.path(mut c, [4.5, 19.5, 5.8, 14.8, 15.8, 4.8, 19.2, 8.2, 9.2, 18.2, 4.5, 19.5])
+            p.line(mut c, 13.4, 7.2, 16.8, 10.6)
+        }
+        .Text => {
+            p.path(mut c, [5.5, 8.0, 5.5, 5.5, 18.5, 5.5, 18.5, 8.0])
+            p.line(mut c, 12.0, 5.5, 12.0, 18.5)
+            p.line(mut c, 9.5, 18.5, 14.5, 18.5)
+        }
+        .StickyNote => {
+            p.path(mut c, [13.5, 19.0, 5.0, 19.0, 5.0, 5.0, 19.0, 5.0, 19.0, 13.5, 13.5, 19.0])
+            p.path(mut c, [13.5, 19.0, 13.5, 13.5, 19.0, 13.5])
+        }
+        .Image => {
+            p.box(mut c, 4.0, 5.0, 16.0, 14.0, 2.0)
+            p.circle(mut c, 9.0, 9.8, 1.5)
+            p.path(mut c, [4.8, 17.5, 9.5, 13.5, 12.0, 15.5, 15.5, 11.5, 19.5, 15.5])
+        }
+        .Eraser => {
+            p.path(mut c, [9.0, 19.0, 4.5, 14.5, 13.5, 5.5, 19.5, 11.5, 12.0, 19.0, 9.0, 19.0])
+            p.line(mut c, 9.2, 9.8, 15.2, 15.8)
+            p.line(mut c, 12.0, 19.0, 19.5, 19.0)
+        }
+        .Frame => {
+            for at in [8.0f32, 16.0] {
+                p.line(mut c, at, 4.5, at, 19.5)
+                p.line(mut c, 4.5, at, 19.5, at)
+            }
+        }
+    }
+}
+
+priv fn paint_order(mut c: ui.canvas.Ctx, p: Pen, z: ZMove) {
+    let up = z is .Forward | .Front
+    let tip = if up { 5.5 } else { 18.5 }
+    let tail = if up { 16.0 } else { 8.0 }
+    let side = if up { tip + 4.5 } else { tip - 4.5 }
+    p.line(mut c, 12.0, tail, 12.0, tip)
+    p.path(mut c, [7.5, side, 12.0, tip, 16.5, side])
+    if z is .Front | .Back {
+        let y = if up { 19.0 } else { 5.0 }
+        p.line(mut c, 6.0, y, 18.0, y)
+    }
+}
+
+priv fn paint_align(mut c: ui.canvas.Ctx, p: Pen, a: Align) {
+    // The guide line, then two bars that touch it.
+    let edge = match a { .Left | .Top => 4.5, .Center | .Middle => 12.0, .Right | .Bottom => 19.5 }
+    let upright = a is .Left | .Center | .Right
+    if upright { p.line(mut c, edge, 4.0, edge, 20.0) } else { p.line(mut c, 4.0, edge, 20.0, edge) }
+    let bars: [(f32, f32); 2] = [(8.5, 11.0), (15.5, 7.0)]
+    let q = Pen { width: 3.2, ..p }
+    for i in 0..2 {
+        let (across, length) = bars[i]
+        let from = match a { .Left | .Top => 8.0, .Center | .Middle => 12.0 - length / 2.0, .Right | .Bottom => 16.0 - length }
+        if upright { q.line(mut c, from, across, from + length, across) } else { q.line(mut c, across, from, across, from + length) }
+    }
+}
+
+priv fn paint_head(mut c: ui.canvas.Ctx, p: Pen, h: Head, at_start: bool) {
+    // Drawn pointing right, mirrored for the start of a line.
+    let m = if at_start { -1.0 } else { 1.0 }
+    p.line(mut c, 12.0 - 7.5 * m, 12.0, 12.0 + (if h is .None { 7.5 } else { 6.0 }) * m, 12.0)
+    let tip = 12.0 + 7.5 * m
+    let back = 12.0 + 2.0 * m
+    match h {
+        .None => ()
+        .Arrow => p.path(mut c, [back, 7.0, tip, 12.0, back, 17.0])
+        .Triangle => {
+            c.tri_solid(p.at(tip, 12.0), p.at(back, 7.2), p.at(back, 16.8), p.ink, 0u32)
+            p.path(mut c, [tip, 12.0, back, 7.2, back, 16.8, tip, 12.0])
+        }
+        .Dot => p.dot(mut c, 12.0 + 5.5 * m, 12.0, 6.0)
+        .Bar => p.line(mut c, tip, 6.5, tip, 17.5)
+    }
+}
+
+/// The mark and its larger illustration use the same vector construction at any density.
+priv fn ray(x: f32, y: f32, r: f32, angle: f32) -> ui.canvas.Pt {
+    let (s, c) = std.f32.sin_cos(angle)
+    ui.canvas.Pt { x: x + c * r, y: y + s * r }
+}
+
+/// A red ink splat with alternating long and short points and a pair of eyes.
+priv fn ink_star(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32) {
+    let red = hex(0xFF5848)
+    let o = ui.canvas.Pt { x, y }
+    let step = std.f32.TAU / 26.0
+    let a = ray(x, y, r, 0.1)
+    for i in 1..=26 {
+        let b = ray(x, y, if i % 2 == 0 { r } else { r * 0.75 }, 0.1 + step * i.to_f32())
+        c.tri_solid(o, a, b, red, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        a = b
+    }
+    let black = Pen { k: 1.0, ink: hex(0x291716), width: r * 0.083 }
+    let white = Pen { k: 1.0, ink: hex(0xFFF9E8), width: r * 0.27 }
+    for i in [-1.0f32, 1.0] {
+        let u = x + i * r * 0.17
+        let v = y - r * (0.15 + i * 0.035)
+        white.line(mut c, u, v - r * 0.08, u + r * 0.02, v + r * 0.075)
+        black.line(mut c, u + r * 0.04, v, u + r * 0.05, v + r * 0.09)
+    }
+    black.curve(mut c, x - r * 0.24, y + r * 0.21, x + r * 0.11, y + r * 0.53, x + r * 0.36, y + r * 0.14)
+}
+
+priv fn sparkle(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
+    let p = Pen { k: 1.0, ink, width: 2.0 }
+    for dx in [-1.0f32, 1.0] {
+        for dy in [-1.0f32, 1.0] { p.curve(mut c, x + r * dx * 0.8, y, x + dx, y + dy, x, y + dy * r) }
+    }
+}
+
+priv fn welcome_art(mut c: ui.canvas.Ctx, s: Skin) {
+    let p = Pen { k: 1.0, ink: s.text, width: 2.7 }
+    let blue = Pen { ink: hex(if s.dark { 0x85BEFF } else { 0x3371E9 }), width: 3.3, ..p }
+    // A single continuous loop into the graphite tip.
+    blue.curve(mut c, 18.0, 115.0, 83.0, 74.0, 88.0, 102.0)
+    blue.curve(mut c, 88.0, 102.0, 90.0, 131.0, 58.0, 134.0)
+    blue.curve(mut c, 58.0, 134.0, 41.0, 134.0, 62.0, 116.0)
+    blue.curve(mut c, 62.0, 116.0, 76.0, 104.0, 130.0, 125.0)
+    blue.curve(mut c, 130.0, 125.0, 191.0, 147.0, 229.0, 123.0)
+    sparkle(mut c, 75.0, 46.0, 14.0, s.text)
+    sparkle(mut c, 94.0, 61.0, 6.0, s.text)
+    sparkle(mut c, 339.0, 90.0, 12.0, blue.ink)
+    sparkle(mut c, 352.0, 71.0, 5.0, blue.ink)
+    ink_star(mut c, 180.0, 66.0, 57.0)
+    for i in 0..3 {
+        let y = 31.0 + 10.0 * i.to_f32()
+        p.line(mut c, 112.0 - i.to_f32() * 4.0, y - 9.0, 121.0 - i.to_f32() * 4.0, y)
+    }
+    // An angled yellow pencil with a pink eraser, metal band and exposed wood.
+    let edge = Pen { ink: hex(0x282428), width: 2.4, ..p }
+    let yellow = hex(0xFFD351)
+    let a = p.at(241.0, 91.0)
+    let b = p.at(298.0, 23.0)
+    let d = p.at(322.0, 43.0)
+    let e = p.at(265.0, 111.0)
+    let tip = p.at(229.0, 123.0)
+    c.tri_solid(a, b, d, yellow, 0)
+    c.tri_solid(a, d, e, yellow, 0)
+    c.tri_solid(a, e, tip, hex(0xFFEAC1), 0)
+    let pink = hex(0xFF9FB0)
+    c.tri_solid(b, p.at(308.0, 11.0), d, pink, 0)
+    c.tri_solid(d, p.at(308.0, 11.0), p.at(332.0, 31.0), pink, 0)
+    c.tri_solid(tip, p.at(233.0, 113.0), p.at(240.0, 119.0), edge.ink, 0)
+    edge.path(mut c, [229.0, 123.0, 241.0, 91.0, 308.0, 11.0, 332.0, 31.0, 265.0, 111.0, 229.0, 123.0])
+    edge.path(mut c, [241.0, 91.0, 253.0, 93.0, 255.0, 102.0, 265.0, 111.0])
+    edge.line(mut c, 253.0, 93.0, 304.0, 32.0)
+    edge.line(mut c, 298.0, 23.0, 322.0, 43.0)
+    edge.line(mut c, 294.0, 28.0, 318.0, 48.0)
+}

@@ -1,0 +1,141 @@
+/// Caret movement, edits and undo inside one text, by byte offset on character boundaries. The
+/// toolkit's key table decides what a key means, so the board behaves like every other text field.
+namespace blood_draw
+
+/// The inline editor: which element it edits, the caret, and the other end of the selection.
+@derive(Copy, Eq, Show)
+pub struct TextEdit {
+    pub id: u64
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+}
+
+pub fn TextEdit.range(t: TextEdit) -> (u64, u64) { (std.num.min(t.caret, t.anchor), std.num.max(t.caret, t.anchor)) }
+
+pub fn TextEdit.has_range(t: TextEdit) -> bool { t.caret != t.anchor }
+
+/// Moves the caret to `to`; `extend` keeps the other end so the selection grows.
+pub fn TextEdit.move_to(mut t: TextEdit, to: u64, extend: bool) {
+    t.caret = to
+    if !extend { t.anchor = to }
+}
+
+/// Replaces the selection with `with` and puts the caret after it.
+pub fn TextEdit.replace(mut t: TextEdit, mut text: str, with: str) {
+    let (from, to) = t.range()
+    text = "${text[0..from]}$with${text[to..text.len()]}"
+    t.move_to(from + with.len(), false)
+}
+
+/// The visual line around the caret. A wrapped line ends before the space it broke at, because
+/// the caret after that space belongs to the next line.
+priv fn Element.line_edges(e: Element, at: u64) -> (u64, u64) {
+    if e.kind is .Frame { return (0, e.text.len()) }
+    let lines = e.lines()
+    let ix = caret_line(lines, at)
+    let l = lines[ix]
+    let wrapped = ix + 1 < lines.len() && lines[ix + 1].from == l.to && l.to > l.from
+    (l.from, if wrapped { ui.edit_step(std.bytes.of_str(e.text), 0, e.text.len(), l.to, false, .Grapheme) } else { l.to })
+}
+
+/// Where one step from the caret lands.
+priv fn TextEdit.reach(t: TextEdit, e: Element, unit: ui.CaretUnit, right: bool) -> u64 {
+    if unit is .Line {
+        let (from, to) = e.line_edges(t.caret)
+        return if right { to } else { from }
+    }
+    ui.edit_step(std.bytes.of_str(e.text), 0, e.text.len(), t.caret, right, unit)
+}
+
+/// The place one line up or down. The first line goes to the start and the last one to the end.
+priv fn TextEdit.line_step(t: TextEdit, e: Element, down: bool) -> u64 {
+    let edge = if down { e.text.len() } else { 0 }
+    if e.kind is .Frame { return edge }
+    let lines = e.lines()
+    let row = caret_line(lines, t.caret)
+    if (down && row + 1 == lines.len()) || (!down && row == 0) { return edge }
+    let p = e.caret_pos(t.caret)
+    e.caret_at(pt(p.x, p.y + e.look.font_size * LINE_HEIGHT * (if down { 1.5 } else { -0.5 })))
+}
+
+/// Applies one editing key to the text of `e`. Returns false for a key that is not one.
+pub fn TextEdit.key(mut t: TextEdit, mut e: Element, key: ui.KeyIn, mods: ui.Mods, mac: bool) -> bool {
+    // Cmd with Up or Down on a Mac, and Ctrl with Home or End elsewhere, go to the ends of the text.
+    if mods.cmd && ((mac && key is .Up | .Down) || (!mac && key is .Home | .End)) {
+        t.move_to(if key is .Down | .End { e.text.len() } else { 0 }, mods.shift)
+        return true
+    }
+    match ui.edit_key_on(key, mods, mac) {
+        .Move { unit, right, extend } => {
+            let (from, to) = t.range()
+            let leaves = unit is .Grapheme && t.has_range() && !extend
+            t.move_to(if !leaves { t.reach(e, unit, right) } else if right { to } else { from }, extend)
+            return true
+        }
+        .Delete { unit, right } => {
+            if !t.has_range() {
+                let to = t.reach(e, unit, right)
+                // At the edge of a line its break goes away.
+                t.anchor = if to == t.caret { t.reach(e, .Grapheme, right) } else { to }
+            }
+            t.replace(mut e.text, "")
+            return true
+        }
+        .SelectAll => {
+            t.anchor = 0
+            t.caret = e.text.len()
+            return true
+        }
+        _ => ()
+    }
+    match key {
+        .Enter => t.replace(mut e.text, "\n")
+        .Tab => t.replace(mut e.text, "    ")
+        .Space => t.replace(mut e.text, " ")
+        .Up | .Down => t.move_to(t.line_step(e, key is .Down), mods.shift)
+        _ => return false
+    }
+    true
+}
+
+// Undo while typing ---------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct TextState { pub text: str, pub caret: u64, pub anchor: u64 }
+
+/// What the last change was. Changes of one kind in a row undo together, one word at a time.
+@derive(Copy, Eq, Show)
+pub enum TypingRun { None, Insert, Delete }
+
+/// The steps inside one text. They go away when typing ends, and the whole text is then one step
+/// of the drawing's own history.
+pub struct Typing { pub undo: Vec<TextState> = [], pub redo: Vec<TextState> = [], pub run: TypingRun = .None }
+
+pub fn TextEdit.state(t: TextEdit, text: str) -> TextState { TextState { text: text.clone(), caret: t.caret, anchor: t.anchor } }
+
+/// Remembers the text as it was `before` a change that ends in `now`.
+pub fn Typing.note(mut y: Typing, move before: TextState, now: str, caret: u64, run: TypingRun) {
+    if before.text == now {
+        y.run = .None
+        return
+    }
+    y.redo.clear()
+    // The first letter after a space starts a new word and a new step.
+    let word = run is .Insert && caret >= 2 && !is_gap(now, caret - 1) && is_gap(now, caret - 2)
+    if run is .None || run != y.run || word { y.undo.push(before) }
+    y.run = run
+}
+
+priv fn is_gap(text: str, at: u64) -> bool { text.byte(at) == ' ' || text.byte(at) == '\n' }
+
+/// Swaps the text with the last step of one list and puts what was there on the other one.
+pub fn Typing.step(mut y: Typing, mut t: TextEdit, mut text: str, back: bool) -> bool {
+    let .Some(to) = (if back { (try y.undo.pop()).ok() } else { (try y.redo.pop()).ok() }) else { return false }
+    let was = t.state(text)
+    if back { y.redo.push(was) } else { y.undo.push(was) }
+    text = to.text
+    t.caret = to.caret
+    t.anchor = to.anchor
+    y.run = .None
+    true
+}

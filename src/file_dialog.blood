@@ -1,0 +1,440 @@
+/// The app's own file browser, for desktops without a dialog program. This file holds its state
+/// and its window; `files.blood` reads the folders for it.
+namespace blood_draw
+
+@derive(Copy, Eq, Show)
+pub enum FileFilter { Images, Drawings, All }
+
+pub fn FileFilter.takes(f: FileFilter, name: str) -> bool {
+    match f { .Images => has_extension(name, IMAGE_EXTENSIONS), .Drawings => has_extension(name, BOARD_EXTENSIONS), .All => true }
+}
+
+@derive(Eq, Show)
+pub struct FileEntry { pub name: str, pub folder: bool, pub bytes: u64 = 0 }
+
+/// A named folder to jump to.
+@derive(Eq, Show)
+pub struct Place { pub label: str, pub path: str }
+
+pub struct Picker {
+    pub job: FileJob = .Open
+    pub folder: str = ""
+    /// Folders first, each part by name or by size.
+    pub entries: Vec<FileEntry> = []
+    pub by_size: bool = false
+    pub places: Vec<Place> = []
+    pub filter: FileFilter = .All
+    /// Index into `entries`: the row that Enter takes.
+    pub selected: Option<u64> = .None
+    /// Every chosen row when a job takes several files, in the order they were chosen.
+    pub marked: Vec<u64> = []
+    /// The first row on the screen, and what the wheel has turned since the last whole row.
+    pub first: u64 = 0
+    pub turned: f32 = 0.0
+    /// What the path bar holds. It follows the folder until something is typed.
+    pub path: str = ""
+    /// The file name to save under, with its caret and selection.
+    pub name: ui.TextField = ui.TextField {}
+    /// The name of a folder that is about to be made.
+    pub new_folder: Option<str> = .None
+    pub error: str = ""
+}
+
+pub enum PickerMsg {
+    GoTo(str)
+    /// A press on row `ix` of `entries`. The second one of a double-click opens it.
+    Press { ix: u64, clicks: u32, mods: ui.Mods }
+    Step { by: i64 }
+    Wheel { dy: f32 }
+    SortBySize(bool)
+    Filter(FileFilter)
+    Path(str)
+    EnterPath
+    /// Replaces the file name, or edits it as a key asks.
+    Name(str)
+    EditName(ui.FieldChange)
+    /// Opens the field for a new folder, fills it, and makes the folder.
+    NewFolder
+    FolderName(str)
+    MakeFolder
+    Confirm
+}
+
+/// Puts the folders first and sorts each part. The largest files come first by size.
+pub fn Picker.sort(mut p: Picker) {
+    let by_size = p.by_size
+    p.entries.sort_by { (x: FileEntry, y: FileEntry) -> Ordering =>
+        if x.folder != y.folder { return if x.folder { .Less } else { .Greater } }
+        if by_size && !x.folder && x.bytes != y.bytes { return if x.bytes > y.bytes { .Less } else { .Greater } }
+        let order = std.text.lower(x.name).cmp(std.text.lower(y.name))
+        if order is .Equal { x.name.cmp(y.name) } else { order }
+    }
+}
+
+/// Chooses one row and no other.
+pub fn Picker.choose(mut p: Picker, row: Option<u64>) {
+    p.selected = row
+    p.marked = match row { .Some(i) => [i], .None => [] }
+}
+
+/// Whether the job takes several files at once.
+pub fn Picker.takes_many(p: Picker) -> bool { p.job is .InsertImage }
+
+/// Puts `name` into the name field and selects it up to its ending, so typing replaces the stem.
+priv fn Picker.set_name(mut p: Picker, name: str) {
+    p.name.set(name)
+    let ending = std.path.extension(name) ?? ""
+    p.name.select(0, if ending.is_empty() { name.len() } else { name.len() - ending.len() - 1 })
+}
+
+/// Indexes of the entries that the filter lets through.
+pub fn Picker.shown(p: Picker) -> Vec<u64> { [i for i in 0..p.entries.len() if p.entries[i].folder || p.filter.takes(p.entries[i].name)] }
+
+/// `name` with the ending `extension`, unless it has it already.
+pub fn with_extension(name: str, extension: str) -> str {
+    if name.is_empty() || std.text.lower(name).ends_with(".$extension") { name.clone() } else { "$name.$extension" }
+}
+
+/// Opens the browser. The folder is read by the request it leaves behind.
+pub fn App.open_picker(mut a: App, job: FileJob) {
+    let filter: FileFilter = match job { .InsertImage | .ReplaceImage | .ExportPng => .Images, .Open | .SaveAs => .Drawings, .ExportSvg => .All }
+    a.picker = Picker { job, filter }
+    if job.saves() { a.picker.set_name(a.suggested_name(job)) }
+    a.overlay = .Files
+    a.requests.push(.ListFolder(a.start_folder(job)))
+    a.focus = .Some(if job.saves() { .FileName } else { .FilePath })
+}
+
+/// The folder a dialog for `job` starts in. Images have a last folder of their own.
+pub fn App.start_folder(a: App, job: FileJob) -> str { if job is .InsertImage | .ReplaceImage && !a.image_folder.is_empty() { a.image_folder.clone() } else { a.folder.clone() } }
+
+/// Height of the file list, which takes what the other rows of the window leave.
+priv fn App.list_height(a: App) -> f32 {
+    let rest: f32 = 328.0
+    if a.picker.job.saves() { rest += 44.0 }
+    if a.picker.new_folder.is_some() { rest += 43.0 }
+    std.f32.clamp(a.h - rest, 98.0, 338.0)
+}
+
+/// Whole rows the list shows at once.
+pub fn App.list_rows(a: App) -> u64 { std.num.max(((a.list_height() - LIST_PAD) / ROW_H).to_u64(), 1) }
+
+/// Moves the list so that row `at` of the shown ones is on the screen.
+priv fn App.reveal_row(mut a: App, at: u64) {
+    let rows = a.list_rows()
+    if at < a.picker.first { a.picker.first = at }
+    if at >= a.picker.first + rows { a.picker.first = at + 1 - rows }
+}
+
+/// Applies one step in the browser.
+pub fn App.pick_file(mut a: App, move m: PickerMsg) {
+    a.picker.error = ""
+    match move m {
+        .GoTo(path) => a.requests.push(.ListFolder(path))
+        .Press { ix, clicks, mods } => {
+            if ix >= a.picker.entries.len() { return }
+            let file = !a.picker.entries[ix].folder
+            if file && clicks < 2 && a.picker.takes_many() && (mods.cmd || mods.ctrl || mods.shift) {
+                a.mark_row(ix, mods.shift)
+                return
+            }
+            a.picker.choose(.Some(ix))
+            if a.picker.job.saves() && file { a.picker.set_name(a.picker.entries[ix].name.clone()) }
+            if clicks >= 2 { a.confirm_picker() }
+        }
+        .Wheel { dy } => {
+            a.picker.turned += dy
+            let steps = std.f32.trunc(a.picker.turned / ROW_H)
+            a.picker.turned -= steps * ROW_H
+            let last = a.picker.shown().len().to_i64() - a.list_rows().to_i64()
+            a.picker.first = std.num.clamp(a.picker.first.to_i64() + steps.to_i64(), 0, std.num.max(last, 0)).to_u64()
+        }
+        .SortBySize(on) => {
+            let name: Option<str> = match a.picker.selected { .Some(i) if i < a.picker.entries.len() => .Some(a.picker.entries[i].name.clone()), _ => .None }
+            a.picker.by_size = on
+            a.picker.sort()
+            a.picker.choose(.None)
+            a.picker.first = 0
+            // The same file stays chosen at its new place.
+            for i in 0..a.picker.entries.len() { if name == .Some(a.picker.entries[i].name.clone()) { a.picker.choose(.Some(i)) } }
+            let rows = a.picker.shown()
+            for at in 0..rows.len() { if a.picker.selected == .Some(rows[at]) { a.reveal_row(at) } }
+        }
+        .Step { by } => {
+            let rows = a.picker.shown()
+            if rows.is_empty() { return }
+            let now: Option<u64> = .None
+            for i in 0..rows.len() { if a.picker.selected == .Some(rows[i]) { now = .Some(i) } }
+            let last = rows.len() - 1
+            let to = match now {
+                .Some(i) => if by < 0 { if i == 0 { 0 } else { i - 1 } } else { std.num.min(i + 1, last) }
+                .None => if by < 0 { last } else { 0 }
+            }
+            a.picker.choose(.Some(rows[to]))
+            a.reveal_row(to)
+        }
+        .Filter(f) => {
+            a.picker.filter = f
+            a.picker.choose(.None)
+            a.picker.first = 0
+        }
+        .Path(text) => a.picker.path = text
+        // Enter goes to a typed path. While nothing is typed it takes the highlighted row.
+        .EnterPath => if a.picker.path == a.picker.folder { a.confirm_picker() } else { a.requests.push(.ResolvePath(std.path.join(a.picker.folder, a.picker.path.trim()))) }
+        .Name(text) => a.picker.name.set(text)
+        .EditName(change) => {
+            let before = a.picker.name.value.clone()
+            let _ = a.picker.name.apply_change(change)
+            // A typed name is what gets saved, not the row chosen before.
+            if a.picker.name.value != before { a.picker.choose(.None) }
+        }
+        .NewFolder => {
+            a.picker.new_folder = if a.picker.new_folder.is_some() { .None } else { .Some("") }
+            a.focus = .Some(if a.picker.new_folder.is_some() { .FolderName } else { .FilePath })
+        }
+        .FolderName(text) => a.picker.new_folder = .Some(text)
+        .MakeFolder => {
+            let name = (a.picker.new_folder ?? "").trim()
+            if name.is_empty() || name.contains("/") || name == "." || name == ".." {
+                a.picker.error = if name.is_empty() { "Type a name for the folder" } else { "This name cannot be used for a folder" }
+                return
+            }
+            a.requests.push(.MakeFolder(std.path.join(a.picker.folder, name)))
+            a.focus = .Some(if a.picker.job.saves() { .FileName } else { .FilePath })
+        }
+        .Confirm => a.confirm_picker()
+    }
+}
+
+/// Adds row `ix` to the chosen ones or takes it out. `reach` adds every file from the last row to it.
+priv fn App.mark_row(mut a: App, ix: u64, reach: bool) {
+    // A folder that was chosen first does not count as a file.
+    let marked = [i for i in a.picker.marked if !a.picker.entries[i].folder]
+    if reach && a.picker.selected is .Some(from) {
+        for i in a.picker.shown() {
+            let between = i >= std.num.min(from, ix) && i <= std.num.max(from, ix)
+            if between && !a.picker.entries[i].folder && !marked.contains(i) { marked.push(i) }
+        }
+    } else if marked.contains(ix) { marked = [i for i in marked if i != ix] } else { marked.push(ix) }
+    a.picker.marked = marked
+    a.picker.selected = .Some(ix)
+}
+
+/// Goes into the chosen folder, or finishes with the chosen file.
+priv fn App.confirm_picker(mut a: App) {
+    if a.picker.marked.len() > 1 {
+        a.finish_picker([std.path.join(a.picker.folder, a.picker.entries[i].name) for i in a.picker.marked if i < a.picker.entries.len()])
+        return
+    }
+    let chosen: Option<FileEntry> = match a.picker.selected { .Some(i) => a.picker.entries.get_cloned(i), .None => .None }
+    if chosen is .Some(e) && e.folder {
+        a.requests.push(.ListFolder(std.path.join(a.picker.folder, e.name)))
+        return
+    }
+    if a.picker.job.saves() {
+        let name = a.picker.name.value.trim()
+        if name.is_empty() || name.contains("/") {
+            a.picker.error = if name.is_empty() { "Type a file name" } else { "A file name cannot contain /" }
+            return
+        }
+        a.requests.push(.SaveTo(std.path.join(a.picker.folder, with_extension(name, a.picker.job.extension()))))
+        return
+    }
+    let .Some(e) = chosen else {
+        // Without a choice the path bar may name the file.
+        if !a.picker.path.trim().is_empty() && a.picker.path != a.picker.folder { a.requests.push(.ResolvePath(std.path.join(a.picker.folder, a.picker.path.trim()))) } else { a.picker.error = "Choose a file first" }
+        return
+    }
+    a.finish_picker([std.path.join(a.picker.folder, e.name)])
+}
+
+/// Closes the browser and does its job with `paths`.
+pub fn App.finish_picker(mut a: App, paths: [str]) {
+    a.overlay = .None
+    a.focus = .Some(.Board)
+    if a.picker.job is .InsertImage | .ReplaceImage { a.image_folder = a.picker.folder.clone() } else { a.folder = a.picker.folder.clone() }
+    a.use_paths(a.picker.job, paths)
+}
+
+// The window ----------------------------------------------------------------
+
+priv const PICKER_W: f32 = 720.0
+priv const ROW_H: f32 = 30.0
+/// Border and padding of the list, above and below its rows.
+priv const LIST_PAD: f32 = 8.0
+
+priv fn card_id() -> ui.Id { ui.key("root").child("modal").child("frame").child("card") }
+
+pub fn path_id() -> ui.Id { card_id().child("path").child("field") }
+
+pub fn name_id() -> ui.Id { card_id().child("name").child("field") }
+
+pub fn folder_id() -> ui.Id { card_id().child("new-folder").child("field") }
+
+/// One line of text input on a tinted background.
+@inline
+priv fn input_line(s: Skin, mut v: ui.View<Msg>, key: str, label: str, value: str, enter: PickerMsg, send: |move str| -> Msg) {
+    let style = v.style(ui.Style { bg: .Some(s.field), border: .Some(s.line), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(key, ui.Box { style, align: .Center, w: .Fill, h: .Fixed { pt: 34.0 } }) { v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(s.text), font: ui.Font.sized(13.0, s.faces.normal) })
+        v.field("field", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: clear }, send)
+        v.on_key(.Enter, ui.Mods {}, .Files(enter.clone()))
+        v.on_key(.Down, ui.Mods {}, .Files(.Step { by: 1 }))
+        v.on_key(.Up, ui.Mods {}, .Files(.Step { by: -1 }))
+        v.on_key(.Escape, ui.Mods {}, .Do(.Dismiss))
+    }
+}
+
+/// The file name to save under. Its caret and selection belong to the app, so it can start with
+/// the stem selected.
+priv fn name_line(p: Picker, s: Skin, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(s.field), border: .Some(s.line), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("name", ui.Box { style, align: .Center, w: .Fill, h: .Fixed { pt: 34.0 } }) { v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(s.text), font: ui.Font.sized(13.0, s.faces.normal) })
+        v.text_field("field", "File name", p.name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: clear }, |move c: ui.FieldChange| -> Msg { .Files(.EditName(c)) })
+        v.on_key(.Enter, ui.Mods {}, .Files(.Confirm))
+        v.on_key(.Down, ui.Mods {}, .Files(.Step { by: 1 }))
+        v.on_key(.Up, ui.Mods {}, .Files(.Step { by: -1 }))
+        v.on_key(.Escape, ui.Mods {}, .Do(.Dismiss))
+    }
+}
+
+/// A small rounded button with a name.
+priv fn pill(s: Skin, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        radius: 13.0
+        bg: .Some(if on { s.active } else { s.field })
+        hover_bg: if on { .None } else { .Some(s.hover) }
+        color: .Some(if on { s.accent } else { s.text })
+        font: ui.Font.aligned(12.0, s.faces.medium, .Center)
+    })
+    let w = text_width(label, .Normal, 12.0) + 24.0
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 26.0 }, style, msg)
+}
+
+/// The path as folders to click, shortened in the middle of long paths.
+priv fn breadcrumb(p: Picker, s: Skin, mut v: ui.View<Msg>) {
+    let parts: Vec<str> = [x.clone() for x in p.folder.split("/") if !x.is_empty()]
+    let from = if parts.len() > 4 { parts.len() - 4 } else { 0 }
+    v.row("crumbs", ui.Box { align: .Center, gap: 3.0, w: .Fill, h: .Fixed { pt: 28.0 } }) { v =>
+        let up = std.path.parent(p.folder) ?? "/"
+        let style = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(s.hover) })
+        v.col("up", ui.Box { style, justify: .Center, ..ui.Box.fixed(28.0, 28.0).with_align(.Center) }) { v =>
+            v.on_click(.Files(.GoTo(up)))
+            v.describe_label("Parent folder")
+            draw_icon(mut v, .Up, s.text, 18.0)
+        }
+        crumb(s, mut v, 0, "/", "/", parts.is_empty())
+        if from > 0 { words(mut v, "more", "…", 13.0, s.faces.normal, s.muted) }
+        let path = ""
+        for i in 0..parts.len() {
+            path.push("/${parts[i]}")
+            if i >= from { crumb(s, mut v, i + 1, fit_name(parts[i], 122.0, 13.0), path, i + 1 == parts.len()) }
+        }
+    }
+}
+
+priv fn crumb(s: Skin, mut v: ui.View<Msg>, ix: u64, label: str, path: str, here: bool) {
+    let style = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(s.hover), pad: ui.Insets.xy(6.0, 4.0) })
+    if ix > 1 { words(mut v, "slash-$ix", "/", 12.5, s.faces.normal, s.muted) }
+    v.row_at("crumb", ix, ui.Box { style, ..ui.Box.hug() }) { v =>
+        v.on_click(.Files(.GoTo(path.clone())))
+        words(mut v, "name", label, 12.5, if here { s.faces.semibold } else { s.faces.normal }, if here { s.text } else { s.muted })
+    }
+}
+
+/// `name` cut in the middle to `most` characters, so its ending stays readable.
+pub fn clip_name(name: str, most: u64) -> str {
+    let chars = [c for c in name.chars()]
+    if chars.len() <= most || most < 6 { return name.clone() }
+    let tail = most / 3
+    let out = ""
+    for i in 0..most - tail - 1 { out.push_char(chars[i]) }
+    out.push("…")
+    for i in chars.len() - tail..chars.len() { out.push_char(chars[i]) }
+    out
+}
+
+pub fn draw_files(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let p = a.picker
+    let saves = p.job.saves()
+    let frame = ui.Box { justify: .Center, ..ui.Box.fill().with_align(.Center) }
+    over_board(mut v, s.scrim(), frame, .Do(.Dismiss)) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 18.0, true), gap: 9.0, w: .Fixed { pt: PICKER_W }, h: .Hug }) { v =>
+            title_bar(s, mut v, p.job.title())
+            breadcrumb(p, s, mut v)
+            input_line(s, mut v, "path", "Folder or file path", p.path, .EnterPath, |move t: str| -> Msg { .Files(.Path(t)) })
+            v.row("places", ui.Box { gap: 6.0, align: .Center, w: .Fill, h: .Fixed { pt: 28.0 } }) { v =>
+                for x in p.places { pill(s, mut v, x.label, x.label, x.path == p.folder, .Files(.GoTo(x.path.clone()))) }
+                v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+                let kinds: [(FileFilter, str); 3] = [(.Images, "Images"), (.Drawings, "Drawings"), (.All, "All")]
+                for i in 0..3 { pill(s, mut v, "only-${kinds[i].1}", kinds[i].1, p.filter == kinds[i].0, .Files(.Filter(kinds[i].0))) }
+            }
+            if p.new_folder is .Some(name) { input_line(s, mut v, "new-folder", "Name of the new folder", name, .MakeFolder, |move t: str| -> Msg { .Files(.FolderName(t)) }) }
+            file_list(p, s, mut v, a.list_height(), a.list_rows())
+            v.key(.Enter, ui.Mods {}, .Files(.Confirm))
+            v.key(.Down, ui.Mods {}, .Files(.Step { by: 1 }))
+            v.key(.Up, ui.Mods {}, .Files(.Step { by: -1 }))
+            if saves { name_line(p, s, mut v) }
+            v.row("buttons", ui.Box { gap: 8.0, align: .Center, w: .Fill, h: .Fixed { pt: 36.0 } }) { v =>
+                pill(s, mut v, "new-folder", "New Folder", p.new_folder.is_some(), .Files(.NewFolder))
+                pill(s, mut v, "sort", if p.by_size { "Sort: Size" } else { "Sort: Name" }, false, .Files(.SortBySize(!p.by_size)))
+                let many = p.marked.len() > 1
+                let note = if many && p.error.is_empty() { "${p.marked.len()} images chosen" } else { p.error.clone() }
+                v.text_box("note", note, .Fill, line_box(12.5), v.style(ui.Style { font: ui.Font.sized(12.5, s.faces.medium), color: .Some(if p.error.is_empty() { s.muted } else { s.danger }) }))
+                wide_button(s, mut v, "cancel", "Cancel", .Quiet, .Do(.Dismiss))
+                wide_button(s, mut v, "confirm", p.job.verb(), .Main, .Files(.Confirm))
+            }
+        }
+    }
+}
+
+/// The rows on the screen. The app moves the list itself, so the arrow keys can bring a row into
+/// view and long folders cost nothing.
+priv fn file_list(p: Picker, s: Skin, mut v: ui.View<Msg>, height: f32, fits: u64) {
+    let rows = p.shown()
+    let well = v.style(ui.Style { border: .Some(s.line), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(3.0), clip_children: true })
+    v.stack("list", ui.Box { style: well, w: .Fill, h: .Fixed { pt: height } }) { v =>
+        if rows.is_empty() {
+            v.col("none", ui.Box { justify: .Center, ..ui.Box.fill().with_align(.Center) }) { v => words(mut v, "text", "Nothing of this type here", 13.0, s.faces.normal, s.muted) }
+            return
+        }
+        let from = std.num.min(p.first, rows.len() - 1)
+        v.col("rows", ui.Box { w: .Fill, h: .Hug }) { v =>
+            for at in from..std.num.min(from + fits, rows.len()) { file_row(p, s, mut v, rows[at]) }
+        }
+        if rows.len() > fits {
+            let track = height - LIST_PAD
+            let size = std.f32.max(track * fits.to_f32() / rows.len().to_f32(), 24.0)
+            let y = (track - size) * from.to_f32() / (rows.len() - fits).to_f32()
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PICKER_W - 44.0 - 5.0, std.f32.min(y, track - size), 4.0, size), fill: s.muted.with_alpha(0.5), radius: 2.0 })
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Files(.Wheel { dy }))
+        _ => .Pass
+    } }
+}
+
+priv fn file_row(p: Picker, s: Skin, mut v: ui.View<Msg>, ix: u64) {
+    let e = p.entries[ix]
+    let on = p.selected == .Some(ix) || p.marked.contains(ix)
+    let ink = if on { s.accent } else { s.text }
+    let style = v.style(ui.Style { radius: 6.0, bg: .Some(if on { s.active } else { ui.Color.clear() }), hover_bg: if on { .None } else { .Some(s.hover) }, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row_at("file", ix, ui.Box { style, align: .Center, gap: 9.0, w: .Fill, h: .Fixed { pt: ROW_H } }) { v =>
+        let icon: Icon = if e.folder { .Folder } else if FileFilter.Images.takes(e.name) { .Tool(.Image) } else { .File }
+        draw_icon(mut v, icon, if e.folder { s.accent } else { s.muted }, 17.0)
+        words(mut v, "name", fit_name(e.name, 528.0, 13.5), 13.0, s.faces.normal, ink)
+        v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+        if !e.folder { words(mut v, "size", size_text(e.bytes), 12.0, s.faces.normal, s.muted) }
+    }
+    v.on_input { move ev =>
+        let mods = ev.mods
+        match ev.kind {
+            .Down { button, clicks } if button is .Left => .Send(.Files(.Press { ix, clicks, mods }))
+            .Wheel { dy, .. } => .Send(.Files(.Wheel { dy }))
+            _ => .Pass
+        }
+    }
+    v.describe_label(e.name)
+}

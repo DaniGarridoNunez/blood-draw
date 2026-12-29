@@ -1,0 +1,199 @@
+/// Tests for what leaves the app and comes into it: Excalidraw files, the fonts inside an SVG,
+/// large images in a PNG, and the fonts inside the program.
+namespace blood_draw
+
+priv const RICH_SCENE: str = r##"{
+  "type": "excalidraw", "version": 2,
+  "elements": [
+    {"id":"card","type":"rectangle","x":0,"y":0,"width":200,"height":100,"strokeColor":"transparent","backgroundColor":"#a5d8ff","fillStyle":"solid"},
+    {"id":"t1","type":"text","x":10,"y":10,"width":80,"height":25,"text":"Seen","fontSize":20,"fontFamily":5,"textAlign":"right","verticalAlign":"top","containerId":"card","strokeColor":"#1e1e1e"},
+    {"id":"ghost","type":"rectangle","x":0,"y":300,"width":200,"height":100,"strokeColor":"transparent","backgroundColor":"transparent"},
+    {"id":"t2","type":"text","x":10,"y":310,"width":80,"height":25,"text":"Free","fontSize":20,"textAlign":"left","containerId":"ghost","strokeColor":"#e03131"},
+    {"id":"way","type":"arrow","x":300,"y":50,"width":200,"height":0,"points":[[0,0],[200,0]],"strokeColor":"#1971c2"},
+    {"id":"t3","type":"text","x":380,"y":40,"width":40,"height":25,"text":"calls","fontSize":16,"containerId":"way","strokeColor":"#1971c2"},
+    {"id":"loop","type":"line","x":600,"y":0,"width":100,"height":100,"points":[[0,0],[100,0],[100,100],[0,0]],"strokeColor":"#2f9e44","backgroundColor":"#b2f2bb","fillStyle":"solid"},
+    {"id":"wrapped","type":"text","x":0,"y":500,"width":90,"height":75,"text":"one two\nthree","originalText":"one two three","fontSize":20,"autoResize":false},
+    {"id":"photo","type":"image","x":0,"y":700,"width":50,"height":50,"fileId":"f1","crop":{"x":25,"y":50,"width":50,"height":25,"naturalWidth":100,"naturalHeight":100}},
+    {"id":"page","type":"embeddable","x":800,"y":0,"width":100,"height":100},
+    {"id":"tilt","type":"text","x":900,"y":0,"width":100,"height":25,"text":"tilt","fontSize":20,"angle":0.4},
+    {"id":"u1","type":"magicframe2","x":0,"y":0},
+    {"id":"u2","type":"magicframe2","x":0,"y":0},
+    {"id":"u3","x":0,"y":0}
+  ],
+  "appState": {"viewBackgroundColor":"#ffffff","theme":"dark"},
+  "files": {"f1":{"mimeType":"image/gif","id":"f1","dataURL":"data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs="}}
+}"##
+
+/// The element of `b` with this text.
+priv fn texted(b: Board, text: str) -> Element {
+    for e in b.doc.elements { if e.text == text { return e.clone() } }
+    assert text == "not in the file"
+    Element { kind: .Text }
+}
+
+test "an Excalidraw file keeps label colors, crops, alignment, line fills and arrow labels" {
+    let b = decode_board(RICH_SCENE)?
+    let card = texted(b, "Seen")
+    assert card.kind is .Rectangle && card.look.opacity > 0.0
+    // The outline is not drawn, and the label keeps a color of its own that shows.
+    assert card.text_rgb() == 0x1E1E1E && card.text_color.is_some() || card.look.stroke_color == 0x1E1E1E
+    assert card.look.text_align is .Right && card.vertical_align is .Top
+    assert card.line_origin(0, 1, 40.0).y < 30.0
+
+    let free = texted(b, "Free")
+    assert free.kind is .Text && free.text_rgb() == 0xE03131
+    assert !b.doc.elements.any({ e => e.kind is .Rectangle && e.y == 300.0 })
+
+    let way = texted(b, "calls")
+    assert way.kind is .Arrow && way.look.font_size == 16.0
+    let whole = Element { text: "", ..way.clone() }
+    // The shaft leaves a gap for its label.
+    assert way.sketch().outline.len() != whole.sketch().outline.len()
+
+    let wrapped = texted(b, "one two three")
+    assert wrapped.wrap_width == 90.0 && wrapped.lines().len() == 2
+
+    let area = [e.clone() for e in b.doc.elements if e.kind is .Line]
+    assert area.len() == 1 && area[0].look.fill_color == .Some(0xB2F2BB) && area[0].takes_fill()
+    let photo = [e.clone() for e in b.doc.elements if e.kind is .Image]
+    assert photo[0].crop == .Some(Crop { x: 0.25, y: 0.5, w: 0.5, h: 0.25 })
+    assert b.left_out() == "Not supported: 1 embedded page, 1 rotated text, 2 magicframe2s, 1 item without a type"
+}
+
+test "an SVG carries the fonts it uses and holds its text inside the notes" {
+    let a = App { w: 1440.0, h: 900.0 }
+    let _ = a.ed.doc.add(Element { kind: .StickyNote, w: 200.0, h: 200.0, text: "A longer thought that has to wrap inside its note" })
+    let _ = a.ed.doc.add(Element { kind: .Text, x: 300.0, text: "let x = 1", look: Look { font_family: .Code } })
+    let .Some(svg) = export_svg(mut a) else { assert false; return }
+    assert svg.contains("@font-face{font-family:'Patrick Hand'") && svg.contains("@font-face{font-family:'JetBrains Mono NL'")
+    assert !svg.contains("@font-face{font-family:'Inter'")
+    // Only the used letters travel: both whole fonts are over 300 kB.
+    assert svg.len() < 60000
+    // Each line says how wide it is, and that fits the note.
+    let parts = svg.split("textLength=\"")
+    let texts: u64 = 0
+    for p in parts {
+        let .Some(w) = (try std.num.parse_f64(p.split("\"")[0])).ok() else { continue }
+        assert w <= 200.0
+        texts += 1
+    }
+    assert texts >= 3
+    // A frame title uses the interface font.
+    let _ = a.ed.doc.add(Element { kind: .Frame, x: 600.0, w: 100.0, h: 100.0, text: "Plan" })
+    let .Some(framed) = export_svg(mut a) else { assert false; return }
+    assert framed.contains("@font-face{font-family:'Inter'")
+}
+
+test "a cut-down font keeps the widths and the outlines of its letters" {
+    let .Some(whole) = font_bytes(0) else { assert false; return }
+    let chars: Set<u32> = Set.new()
+    // The second one is made of two glyphs, and the last one is in no font.
+    for c in [65u32, 0xE9, 0x20, 0x1F600] { let _ = chars.insert(c) }
+    let .Some(part) = subset_font(whole, chars) else { assert false; return }
+    assert part.len() < 12000
+    let .Some(old) = font_tables(whole) else { assert false; return }
+    let .Some(new) = font_tables(part) else { assert false; return }
+    let .Some(old_cmap) = table_of(whole, old, "cmap") else { assert false; return }
+    let .Some(new_cmap) = table_of(part, new, "cmap") else { assert false; return }
+    let .Some(old_map) = unicode_map(old_cmap) else { assert false; return }
+    let .Some(new_map) = unicode_map(new_cmap) else { assert false; return }
+    let .Some(old_width) = table_of(whole, old, "hmtx") else { assert false; return }
+    let .Some(new_width) = table_of(part, new, "hmtx") else { assert false; return }
+    for c in [65u32, 0xE9, 0x20] {
+        let (from, to) = (glyph_of(old_map, c), glyph_of(new_map, c))
+        assert from != 0 && to != 0
+        assert std.bytes.load_u16_be(old_width, from * 4) == std.bytes.load_u16_be(new_width, to * 4)
+    }
+    assert glyph_of(new_map, 66) == 0 && glyph_of(new_map, 0x1F600 & 0xFFFF) == 0
+    // The sum over a whole font file is a fixed number.
+    assert checksum(part) == 0xB1B0AFBA
+    let none: Set<u32> = Set.new()
+    let _ = none.insert(0x4E00)
+    assert subset_font(whole, none).is_none() && subset_font(whole[0..4000], chars).is_none()
+}
+
+test "a large photo is exported from its full pixels" {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } {
+        // Lines of one pixel: a picture shrunk to 2048 pixels would be grey all over.
+        let side: u32 = 3000
+        let px = Vec.with_capacity<u8>(side.to_u64() * 64 * 4)
+        for _ in 0..64 { for x in 0..side { for _ in 0..3 { px.push(if x / 2 % 2 == 0 { 0u8 } else { 255 }) }; px.push(255) } }
+        let a = App { w: 1440.0, h: 900.0 }
+        let _ = a.take_image("lines.png", image.png_encode(image.Image { w: side, h: 64, pixels: px })?, false)
+        a.ed.doc.elements[0].set_bounds(Bounds { x: 0.0, y: 0.0, w: 3000.0, h: 64.0 })
+        a.ed.doc.elements[0].look.edges = .Sharp
+        a.export.scale = 1
+        let .Some(sheet) = a.sheet() else { assert false; return }
+        let m = render_sheet(mut a)?
+        let sharp: u64 = 0
+        for i in 100..2900 {
+            let v = ink_at(m, sheet, i.to_f32() + 0.5, 32.5) & 255
+            if v < 40 || v > 215 { sharp += 1 }
+        }
+        assert sharp > 2500
+    }
+}
+
+test "a picture of more images than a window holds has all of them" {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } {
+        let a = wall(300)?
+        a.export.scale = 1
+        let .Some(sheet) = a.sheet() else { assert false; return }
+        let m = render_sheet(mut a)?
+        for i in [0u64, 29, 150, 191, 192, 193, 299] {
+            let c = a.ed.doc.elements[i].center()
+            assert same_color(ink_at(m, sheet, c.x, c.y), ((i % 256).to_u32() << 16) | ((i / 256).to_u32() << 8) | 9)
+        }
+    }
+}
+
+test "the fonts in the program are exact copies and are unpacked once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${std.sys.Fs.resolve(t.path())?}/fonts"
+        for i in 0..FONT_COUNT {
+            let .Some(bytes) = font_bytes(i) else { assert false; return }
+            assert std.enc.hex_32(std.hash.blake3(bytes)) == font_file(i).blake3
+            assert bytes == std.sys.Fs.read("assets/fonts/${font_file(i).name}")?
+            let .Some(path) = unpack_font(dir, i) else { assert false; return }
+            assert is_font(i, std.sys.Fs.read(path)?)
+            // A damaged copy is written again.
+            bytes[1000] = bytes[1000] ^ 1
+            assert !is_font(i, bytes)
+            std.sys.Fs.write(path, bytes)?
+            assert unpack_font(dir, i) == .Some(path.clone())
+            assert is_font(i, std.sys.Fs.read(path)?)
+        }
+        assert std.sys.Fs.exists("$dir/OFL.txt")?
+    }
+}
+
+test "a program without its assets folder finds every font" {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", dir)
+            std.sys.Env.Test.set("HOME", dir)
+            let paths = prepare_fonts()
+            assert paths.len() == FONT_COUNT
+            for p in paths { assert p.starts_with(dir) }
+            let sh = ui.Window.open(400.0, 300.0, "test", .Light, .Headless { scale: .Scale1x })
+            defer sh.close()
+            assert load_faces(mut sh, paths).complete()
+        }
+    }
+}
+
+test "an empty board shows the export buttons switched off" {
+    let r = Rig.open(Options {})
+    r.app.overlay = .Export
+    r.redraw()
+    // They are there, and neither a click nor Enter does anything.
+    r.click("modal/frame/card/buttons/copy")
+    r.click("modal/frame/card/buttons/file")
+    r.key(.Enter, ui.Mods {})
+    assert r.app.requests.is_empty() && r.app.overlay is .Export
+}

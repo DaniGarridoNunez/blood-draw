@@ -1,0 +1,502 @@
+/// The editing state around a document: camera, tool, look, selection, clipboard and history.
+/// Every command a menu or key can give the board ends up in one of these functions.
+namespace blood_draw
+
+@derive(Copy, Eq, Show)
+pub enum Tool { Hand, Select, Rectangle, Diamond, Ellipse, Arrow, Line, Freedraw, Text, StickyNote, Image, Eraser, Frame }
+
+/// What dragging with the tool makes.
+pub fn Tool.makes(t: Tool) -> Option<ElementKind> {
+    match t {
+        .Rectangle => .Some(.Rectangle)
+        .Diamond => .Some(.Diamond)
+        .Ellipse => .Some(.Ellipse)
+        .Arrow => .Some(.Arrow)
+        .Line => .Some(.Line)
+        .Freedraw => .Some(.Freedraw)
+        .Text => .Some(.Text)
+        .StickyNote => .Some(.StickyNote)
+        .Image => .Some(.Image)
+        .Frame => .Some(.Frame)
+        .Hand | .Select | .Eraser => .None
+    }
+}
+
+/// What the user chose to see and how the pointer behaves.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Prefs {
+    pub theme: Theme = .Light
+    pub bg: CanvasBg = CanvasBg {}
+    pub grid_visible: bool = true
+    pub snap_to_grid: bool = false
+    pub smart_guides: bool = true
+    pub minimap_visible: bool = false
+    pub zen_mode: bool = false
+}
+
+/// `rev` names the state of the document, so a return to a saved state counts as saved.
+pub struct Snapshot { doc: Doc, selection: Set<u64>, rev: u64 }
+
+pub const HISTORY_LIMIT: u64 = 200
+
+/// Undo keeps whole documents. A gesture opens one entry at its start and commits it at its end,
+/// so a drag undoes in one step.
+pub struct History {
+    pub undo: Vec<Snapshot> = []
+    pub redo: Vec<Snapshot> = []
+    priv open: Option<Snapshot> = .None
+}
+
+pub struct Editor {
+    pub doc: Doc = Doc {}
+    pub cam: Camera = Camera {}
+    pub prefs: Prefs = Prefs {}
+    pub tool: Tool = .Select
+    pub tool_locked: bool = false
+    /// The look of the next element.
+    pub look: Look = Look {}
+    pub selection: Set<u64> = Set.new()
+    pub clipboard: Vec<Element> = []
+    /// Pastes so far at `paste_at`, so repeated pastes in one place step away from each other.
+    pub pastes: u64 = 0
+    pub paste_at: Option<Pt> = .None
+    pub history: History = History {}
+    /// Names the current state of the document. A change takes a new one; undo brings the old one back.
+    pub rev: u64 = 0
+    priv last_rev: u64 = 0
+}
+
+priv fn Editor.snapshot(ed: Editor) -> Snapshot { Snapshot { doc: ed.doc.clone(), selection: ed.selection.clone(), rev: ed.rev } }
+
+/// Remembers the document as it is before a change.
+pub fn Editor.begin(mut ed: Editor) { if ed.history.open.is_none() { ed.history.open = .Some(ed.snapshot()) } }
+
+/// Whether a change is open.
+pub fn Editor.is_changing(ed: Editor) -> bool { ed.history.open.is_some() }
+
+/// Ends the change. It becomes one undo step if the drawing is different now.
+pub fn Editor.commit(mut ed: Editor) {
+    let .Some(before) = std.mem.replace(mut ed.history.open, .None) else { return }
+    if before.doc.elements == ed.doc.elements { return }
+    ed.last_rev += 1
+    ed.rev = ed.last_rev
+    ed.history.undo.push(before)
+    if ed.history.undo.len() > HISTORY_LIMIT { let _ = ed.history.undo.try_remove(0) }
+    ed.history.redo.clear()
+}
+
+/// Whether element `id` differs from what it was when the open change began. A new text that has
+/// no letters yet does not count.
+pub fn Editor.changed_since_begin(ed: Editor, id: u64) -> bool {
+    let .Some(before) = ed.history.open else { return false }
+    let .Some(i) = ed.doc.index_of(id) else { return before.doc.has(id) }
+    let now = ed.doc.elements[i]
+    match before.doc.index_of(id) {
+        .Some(k) => before.doc.elements[k] != now
+        .None => !(now.kind is .Text && now.text.trim().is_empty())
+    }
+}
+
+/// Drops the change and puts the document back.
+pub fn Editor.rollback(mut ed: Editor) {
+    let .Some(before) = std.mem.replace(mut ed.history.open, .None) else { return }
+    ed.restore(before)
+}
+
+priv fn Editor.restore(mut ed: Editor, move s: Snapshot) {
+    ed.doc = s.doc
+    ed.selection = s.selection
+    ed.rev = s.rev
+}
+
+/// Shows another document and forgets the history of the old one.
+pub fn Editor.load(mut ed: Editor, move doc: Doc) {
+    ed.doc = doc
+    ed.selection.clear()
+    ed.history = History {}
+    ed.last_rev += 1
+    ed.rev = ed.last_rev
+}
+
+pub fn Editor.undo(mut ed: Editor) -> bool {
+    let .Some(s) = (try ed.history.undo.pop()).ok() else { return false }
+    ed.history.redo.push(ed.snapshot())
+    ed.restore(s)
+    true
+}
+
+pub fn Editor.redo(mut ed: Editor) -> bool {
+    let .Some(s) = (try ed.history.redo.pop()).ok() else { return false }
+    ed.history.undo.push(ed.snapshot())
+    ed.restore(s)
+    true
+}
+
+/// Selects `id` and the group it belongs to.
+pub fn Editor.select_only(mut ed: Editor, id: u64) {
+    ed.selection.clear()
+    let _ = ed.selection.insert(id)
+    ed.selection = ed.doc.with_groups(ed.selection)
+}
+
+pub fn Editor.toggle_selected(mut ed: Editor, id: u64) {
+    let one: Set<u64> = Set.new()
+    let _ = one.insert(id)
+    let all = ed.doc.with_groups(one)
+    let had = ed.selection.contains(id)
+    for k in all.items_view() {
+        if had { let _ = ed.selection.remove(k) } else { let _ = ed.selection.insert(k) }
+    }
+}
+
+pub fn Editor.select_all(mut ed: Editor) {
+    ed.selection.clear()
+    for e in ed.doc.elements { if !e.locked { let _ = ed.selection.insert(e.id) } }
+}
+
+/// The index of the selected element when exactly one is selected.
+pub fn Editor.single(ed: Editor) -> Option<u64> {
+    if ed.selection.len() != 1 { return .None }
+    ed.doc.index_of(ed.selection.items_view()[0])
+}
+
+pub fn Editor.selected(ed: Editor) -> Vec<Element> { [e.clone() for e in ed.doc.elements if ed.selection.contains(e.id)] }
+
+pub fn Editor.any_selected(ed: Editor, keep: |Element| -> bool) -> bool {
+    for e in ed.doc.elements { if ed.selection.contains(e.id) && keep(e) { return true } }
+    false
+}
+
+/// The selected elements that may change: all but the locked ones.
+pub fn Editor.free_ids(ed: Editor) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for e in ed.doc.elements { if !e.locked && ed.selection.contains(e.id) { let _ = out.insert(e.id) } }
+    out
+}
+
+/// Whether something is selected and all of it is locked.
+pub fn Editor.all_locked(ed: Editor) -> bool { !ed.selection.is_empty() && !ed.any_selected({ e => !e.locked }) }
+
+/// The resize frame around the selection in screen points. A single line has point handles instead.
+/// Locked elements stay out of the frame, because the frame does not change them.
+pub fn Editor.selection_frame(ed: Editor) -> Option<SelectionFrame> {
+    if ed.selection.is_empty() { return .None }
+    if ed.single() is .Some(i) {
+        let e = ed.doc.elements[i]
+        if e.kind.is_linear() { return .None }
+        return .Some(SelectionFrame {
+            box: ed.cam.bounds_to_screen(e.bounds()).inflate(SELECT_PAD), angle: e.angle
+            can_rotate: e.kind.can_rotate() && !e.locked, wraps: e.kind is .Text
+        })
+    }
+    let free = ed.free_ids()
+    let .Some(b) = ed.doc.extent(if free.is_empty() { ed.selection } else { free }) else { return .None }
+    .Some(SelectionFrame { box: ed.cam.bounds_to_screen(b).inflate(SELECT_PAD) })
+}
+
+/// Removes the selection and leaves its locked elements. Returns whether anything went away.
+pub fn Editor.delete_selected(mut ed: Editor) -> bool {
+    let gone = ed.free_ids()
+    if gone.is_empty() { return false }
+    ed.begin()
+    ed.doc.remove_all(gone)
+    for id in gone.items_view() { let _ = ed.selection.remove(id) }
+    ed.commit()
+    true
+}
+
+pub fn Editor.copy_selected(mut ed: Editor) -> bool {
+    if ed.selection.is_empty() { return false }
+    ed.clipboard = ed.selected()
+    ed.paste_at = .None
+    true
+}
+
+/// Copies the selected elements that are not locked, for Cut.
+pub fn Editor.copy_free(mut ed: Editor) -> bool {
+    let free = ed.free_ids()
+    if free.is_empty() { return false }
+    ed.clipboard = [e.clone() for e in ed.doc.elements if free.contains(e.id)]
+    ed.paste_at = .None
+    true
+}
+
+/// World units between an element and its copy.
+pub const PASTE_STEP: f32 = 16.0
+
+/// Adds copies of `source` moved by `by`, with fresh ids and groups, and selects them.
+/// Bindings between copied elements follow the copies; others are dropped.
+priv fn Editor.add_copies(mut ed: Editor, source: Vec<Element>, by: Pt) {
+    let ids: Map<u64, u64> = Map.new()
+    let groups: Map<u64, u64> = Map.new()
+    ed.selection.clear()
+    for e in source {
+        let old = e.id
+        let copy = Element { id: 0, seed: 1, x: e.x + by.x, y: e.y + by.y, locked: false, erasing: false, ..e.clone() }
+        if e.group_id is .Some(g) {
+            if !groups.contains(g) {
+                groups.insert(g, ed.doc.next_group)
+                ed.doc.next_group += 1
+            }
+            copy.group_id = groups.lookup(g)
+        }
+        let id = ed.doc.add(copy)
+        ids.insert(old, id)
+        let _ = ed.selection.insert(id)
+    }
+    for e in mut ed.doc.elements {
+        if !ed.selection.contains(e.id) { continue }
+        if e.start_binding is .Some(b) { e.start_binding = ids.lookup(b) }
+        if e.end_binding is .Some(b) { e.end_binding = ids.lookup(b) }
+    }
+}
+
+/// Pastes with the middle at `at`, and a step further each time the place stays the same.
+pub fn Editor.paste(mut ed: Editor, at: Pt) -> bool {
+    if ed.clipboard.is_empty() { return false }
+    ed.pastes = if ed.paste_at == .Some(at) { ed.pastes + 1 } else { 0 }
+    ed.paste_at = .Some(at)
+    let step = PASTE_STEP * ed.pastes.to_f32()
+    let box = ed.clipboard[0].outer_bounds()
+    for e in ed.clipboard { box = box.union(e.outer_bounds()) }
+    let by = at.sub(box.center()).add(pt(step, step))
+    ed.begin()
+    let source = ed.clipboard.clone()
+    ed.add_copies(source, by)
+    ed.commit()
+    true
+}
+
+pub fn Editor.duplicate(mut ed: Editor, by: Pt) {
+    if ed.selection.is_empty() { return }
+    ed.begin()
+    ed.duplicate_open(by)
+    ed.commit()
+}
+
+/// Duplicates inside a change that is already open, so an Alt-drag undoes in one step.
+pub fn Editor.duplicate_open(mut ed: Editor, by: Pt) {
+    let source = ed.selected()
+    ed.add_copies(source, by)
+}
+
+pub fn Editor.group(mut ed: Editor) -> bool {
+    if ed.selection.len() < 2 { return false }
+    ed.begin()
+    let g = ed.doc.next_group
+    ed.doc.next_group += 1
+    for e in mut ed.doc.elements { if ed.selection.contains(e.id) { e.group_id = .Some(g) } }
+    ed.commit()
+    true
+}
+
+pub fn Editor.ungroup(mut ed: Editor) -> bool {
+    if !ed.any_selected({ e => e.group_id.is_some() }) { return false }
+    ed.begin()
+    for e in mut ed.doc.elements { if ed.selection.contains(e.id) { e.group_id = .None } }
+    ed.commit()
+    true
+}
+
+/// Locks the selection, or unlocks it when all of it is locked. Returns whether it is locked now.
+pub fn Editor.toggle_lock(mut ed: Editor) -> bool {
+    let lock = ed.any_selected({ e => !e.locked })
+    ed.begin()
+    for e in mut ed.doc.elements { if ed.selection.contains(e.id) { e.locked = lock } }
+    ed.commit()
+    lock
+}
+
+pub fn Editor.reorder(mut ed: Editor, to: ZMove) {
+    ed.begin()
+    ed.doc.reorder(ed.free_ids(), to)
+    ed.commit()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right, Top, Middle, Bottom }
+
+/// The parts of the selection that move as one: single elements and groups, without what is locked.
+priv fn Editor.units(ed: Editor) -> Vec<Set<u64>> {
+    let free = ed.free_ids()
+    let out: Vec<Set<u64>> = []
+    let placed: Set<u64> = Set.new()
+    for e in ed.doc.elements {
+        if !free.contains(e.id) || placed.contains(e.id) { continue }
+        let one: Set<u64> = Set.new()
+        let _ = one.insert(e.id)
+        let unit: Set<u64> = Set.new()
+        for id in ed.doc.with_groups(one).items_view() { if free.contains(id) { let _ = unit.insert(id) } }
+        for id in unit.items_view() { let _ = placed.insert(id) }
+        out.push(unit)
+    }
+    out
+}
+
+/// Lines the selected elements up with the box around them. A group moves as one.
+pub fn Editor.align(mut ed: Editor, to: Align) {
+    let units = ed.units()
+    let free = ed.free_ids()
+    if units.len() < 2 { return }
+    let .Some(all) = ed.doc.extent(free) else { return }
+    ed.begin()
+    for unit in units {
+        let .Some(b) = ed.doc.extent(unit) else { continue }
+        let by = match to {
+            .Left => pt(all.x - b.x, 0.0)
+            .Center => pt(all.center().x - b.center().x, 0.0)
+            .Right => pt(all.right() - b.right(), 0.0)
+            .Top => pt(0.0, all.y - b.y)
+            .Middle => pt(0.0, all.center().y - b.center().y)
+            .Bottom => pt(0.0, all.bottom() - b.bottom())
+        }
+        ed.shift(unit, by)
+    }
+    ed.doc.reroute(free)
+    ed.commit()
+}
+
+priv fn Editor.shift(mut ed: Editor, ids: Set<u64>, by: Pt) {
+    for e in mut ed.doc.elements {
+        if ids.contains(e.id) {
+            e.x += by.x
+            e.y += by.y
+        }
+    }
+}
+
+/// Makes the gaps between the selected elements equal. The two outer ones stay where they are.
+/// Returns false when there are fewer than three to space out.
+pub fn Editor.distribute(mut ed: Editor, axis: Axis) -> bool {
+    let flat = axis is .Horizontal
+    let parts: Vec<(f32, f32, u64)> = []
+    let units = ed.units()
+    for i in 0..units.len() {
+        let .Some(b) = ed.doc.extent(units[i]) else { continue }
+        parts.push(if flat { (b.x, b.w, i) } else { (b.y, b.h, i) })
+    }
+    let n = parts.len()
+    if n < 3 { return false }
+    parts.sort_by { (a: (f32, f32, u64), b: (f32, f32, u64)) -> Ordering =>
+        let (x, y) = (a.0 + a.1 / 2.0, b.0 + b.1 / 2.0)
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let from = parts[0].0
+    let to = parts[n - 1].0 + parts[n - 1].1
+    let filled: f32 = 0.0
+    for p in parts { filled += p.1 }
+    let gap = (to - from - filled) / (n - 1).to_f32()
+    ed.begin()
+    let at = from
+    for p in parts {
+        let by = at - p.0
+        ed.shift(units[p.2], if flat { pt(by, 0.0) } else { pt(0.0, by) })
+        at += p.1 + gap
+    }
+    ed.doc.reroute(ed.free_ids())
+    ed.commit()
+    true
+}
+
+pub fn Editor.nudge(mut ed: Editor, by: Pt) {
+    let free = ed.free_ids()
+    if free.is_empty() { return }
+    ed.begin()
+    ed.shift(free, by)
+    ed.doc.reroute_moved(free)
+    ed.commit()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Axis { Horizontal, Vertical }
+
+/// Mirrors an image as it is seen, also when it is turned.
+pub fn Element.mirror(mut e: Element, axis: Axis) {
+    if axis is .Horizontal { e.flip_h = !e.flip_h } else { e.flip_v = !e.flip_v }
+    e.angle = std.f32.rem_euclid(-e.angle, std.f32.TAU)
+}
+
+/// Changes every selected image that is not locked, as one undo step.
+pub fn Editor.edit_images(mut ed: Editor, change: |mut Element| -> ()) {
+    let free = ed.free_ids()
+    ed.begin()
+    for e in mut ed.doc.elements { if e.kind is .Image && free.contains(e.id) { change(mut e) } }
+    ed.doc.reroute(free)
+    ed.commit()
+}
+
+/// One property of the look, as the inspector sets it.
+@derive(Copy, Eq, Show)
+pub enum LookEdit {
+    Stroke(u32)
+    Fill(Option<u32>)
+    FillStyle(FillStyle)
+    Width(StrokeWidth)
+    Dash(StrokeDash)
+    Rough(Roughness)
+    Edges(Edges)
+    Opacity(f32)
+    StartHead(Head)
+    EndHead(Head)
+    Family(FontFamily)
+    Size(f32)
+    TextAlign(TextAlign)
+}
+
+pub fn Look.set(mut l: Look, edit: LookEdit) {
+    match edit {
+        .Stroke(c) => l.stroke_color = c
+        .Fill(c) => l.fill_color = c
+        .FillStyle(s) => l.fill_style = s
+        .Width(w) => l.stroke_width = w
+        .Dash(d) => l.stroke_style = d
+        .Rough(r) => l.roughness = r
+        .Edges(e) => l.edges = e
+        .Opacity(o) => l.opacity = std.f32.clamp(o, 0.0, 1.0)
+        .StartHead(h) => l.start_head = h
+        .EndHead(h) => l.end_head = h
+        .Family(f) => l.font_family = f
+        .Size(s) => l.font_size = s
+        .TextAlign(a) => l.text_align = a
+    }
+}
+
+/// Applies one look property to the selection, without what is locked, and to what is drawn next.
+pub fn Editor.set_look(mut ed: Editor, edit: LookEdit) {
+    ed.look.set(edit)
+    for e in mut ed.doc.elements {
+        if e.locked || !ed.selection.contains(e.id) { continue }
+        e.look.set(edit)
+        // A label takes the color of its shape until the shape brings its own.
+        if edit is .Stroke(_) { e.text_color = .None }
+        if edit is .Family(_) | .Size(_) { e.fit_text() }
+    }
+}
+
+/// Gives the selection, without what is locked, every property of `look`, except the heads of lines, which only arrows take.
+pub fn Editor.apply_look(mut ed: Editor, look: Look) {
+    ed.begin()
+    ed.look = look
+    for e in mut ed.doc.elements {
+        if e.locked || !ed.selection.contains(e.id) { continue }
+        let own = e.look
+        e.look = look
+        e.text_color = .None
+        if !(e.kind is .Arrow) {
+            e.look.start_head = own.start_head
+            e.look.end_head = own.end_head
+        }
+        // A note without a fill would look like plain text.
+        if e.kind is .StickyNote && look.fill_color.is_none() { e.look.fill_color = own.fill_color }
+        e.fit_text()
+    }
+    ed.doc.reroute(ed.free_ids())
+    ed.commit()
+}
+
+/// The look the inspector shows: that of the top-most selected element, or of the next one.
+pub fn Editor.shown_look(ed: Editor) -> Look {
+    let out = ed.look
+    for e in ed.doc.elements { if ed.selection.contains(e.id) { out = e.look } }
+    out
+}

@@ -1,0 +1,166 @@
+/// Draws an export with the same renderer as the board, in a window that is never shown.
+namespace blood_draw
+
+@derive(Copy, Eq, Show)
+pub enum ExportProblem { Empty, NoRenderer, NotEncoded, TooManyImages }
+
+pub fn ExportProblem.text(p: ExportProblem) -> str {
+    match p {
+        .Empty => "There is nothing to export"
+        .NoRenderer => "The picture could not be drawn on this computer"
+        .NotEncoded => "The picture could not be written as a PNG"
+        .TooManyImages => "Too many large images lie on top of each other. Export at a smaller scale"
+    }
+}
+
+/// Side of the pieces a picture is drawn in. Every graphics card can draw this size.
+priv const TILE: u32 = 2048
+/// A piece this small is not cut further when its images do not fit. They are drawn coarser.
+priv const TILE_MIN: u32 = 128
+/// Longest side of the bitmaps an export draws images from. Large photos stay sharp in it.
+pub const EXPORT_EDGE: u32 = 4096
+
+/// Pixels of a finished frame as RGBA, or none when nothing was drawn.
+pub fn read_frame(sh: ui.Window) -> Option<image.Image> needs { ui.WindowHost } {
+    let size = sh.pixel_size()
+    let total = size.byte_len()
+    if total == 0 { return .None }
+    let px = Vec.filled<u8>(total, 0u8)
+    let got = {
+        let into: [u8] = px.items.slice_mut(0, total)
+        sh.read_pixels(mut into)
+    }
+    if got != total { return .None }
+    // The window reads back BGRA.
+    for i in 0..total / 4 { px.swap(4 * i, 4 * i + 2) }
+    .Some(image.Image { w: size.w, h: size.h, pixels: px })
+}
+
+/// The drawing as pixels, at the size `App.sheet` tells.
+pub fn render_sheet(mut a: App) -> image.Image needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc } fails { ExportProblem } {
+    let .Some(sheet) = a.sheet() else { fail .Empty }
+    let side_w = std.num.min(sheet.w, TILE)
+    let side_h = std.num.min(sheet.h, TILE)
+    // A window is at least 10 points wide; a smaller picture is cut from its corner.
+    let (tw, th) = (std.num.max(side_w, 16).to_f32(), std.num.max(side_h, 16).to_f32())
+    let sh = ui.Window.open(tw, th, "Blood Draw export", tokens(a.ed.prefs.theme), .Headless { scale: .Scale1x })
+    if !sh.is_open() { fail .NoRenderer }
+    defer sh.close()
+    if a.fonts.is_empty() { a.fonts = prepare_fonts() }
+    let page = App { w: tw, h: th, faces: load_faces(mut sh, a.fonts) }
+    page.ed.doc = a.export_doc()
+    page.ed.prefs = a.ed.prefs
+    // Lends the images to the page, because copies of them can be large.
+    std.mem.swap(mut page.assets, mut a.assets)
+    defer std.mem.swap(mut page.assets, mut a.assets)
+
+    let ink = if a.export.paper { Option<Ink>.Some(a.ed.prefs.bg.ink(a.ed.prefs.theme)) } else { Option<Ink>.None }
+    let out = image.Image { w: sheet.w, h: sheet.h, pixels: Vec.filled<u8>(sheet.w.to_u64() * sheet.h.to_u64() * 4, 0u8) }
+    let y: u32 = 0
+    while y < sheet.h {
+        let x: u32 = 0
+        while x < sheet.w {
+            draw_part(mut page, mut sh, sheet, ink, Part { x, y, w: std.num.min(TILE, sheet.w - x), h: std.num.min(TILE, sheet.h - y) }, mut out)?
+            x += TILE
+        }
+        y += TILE
+    }
+    out
+}
+
+/// A piece of the picture in pixels.
+@derive(Copy)
+priv struct Part { x: u32, y: u32, w: u32, h: u32 }
+
+/// Draws one piece into `out`. One that shows more images than the window holds is cut into four,
+/// because each of those shows fewer. No image is ever left out without a word.
+priv fn draw_part(mut page: App, mut sh: ui.Window, sheet: Sheet, paper: Option<Ink>, p: Part, mut out: image.Image) needs { ui.WindowHost } fails { ExportProblem } {
+    let cam = Camera { x: sheet.area.x + p.x.to_f32() / sheet.scale, y: sheet.area.y + p.y.to_f32() / sheet.scale, zoom: sheet.scale }
+    let edge = EXPORT_EDGE
+    loop {
+        page.scene = plan_scene(page.ed.doc, Viewport { cam, w: p.w.to_f32(), h: p.h.to_f32(), theme: page.ed.prefs.theme, mark_scale: sheet.scale, max_edge: edge })
+        page.plans += 1
+        if load_textures(mut page, mut sh).complete { break }
+        if std.num.max(p.w, p.h) > TILE_MIN {
+            let (w, h) = (std.num.max(p.w / 2, 1), std.num.max(p.h / 2, 1))
+            for (dx, dy, pw, ph) in [(0u32, 0u32, w, h), (w, 0, p.w - w, h), (0, h, w, p.h - h), (w, h, p.w - w, p.h - h)] {
+                if pw > 0 && ph > 0 { draw_part(mut page, mut sh, sheet, paper, Part { x: p.x + dx, y: p.y + dy, w: pw, h: ph }, mut out)? }
+            }
+            return
+        }
+        edge /= 2
+        if edge < TILE_MIN { fail .TooManyImages }
+    }
+    let tile = if paper is .Some(ink) { draw_page(mut page, mut sh, ink)? } else {
+        // The window has no alpha of its own to read. The same picture on white and on black tells it.
+        let light = draw_page(mut page, mut sh, Ink.rgb(0xFFFFFF))?
+        see_through(light, draw_page(mut page, mut sh, Ink.rgb(0x000000))?)
+    }
+    let w = std.num.min(tile.w, p.w).to_u64() * 4
+    for row in 0..std.num.min(tile.h, p.h).to_u64() {
+        let from = row * tile.w.to_u64() * 4
+        let to = ((p.y.to_u64() + row) * out.w.to_u64() + p.x.to_u64()) * 4
+        for i in 0..w { out.pixels[to + i] = tile.pixels[from + i] }
+    }
+}
+
+priv fn draw_page(mut page: App, mut sh: ui.Window, paper: Ink) -> image.Image needs { ui.WindowHost } fails { ExportProblem } {
+    let w = ui.Scene.open<Msg>(256, page.w, page.h)
+    page.paper = paper
+    for _ in 0..2 {
+        let kind = w.step_host_with(page, mut sh, draw_sheet)
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, w.wants_frame()) }
+        w.invalidate()
+    }
+    let .Some(shot) = read_frame(sh) else { fail .NoRenderer }
+    shot
+}
+
+priv fn to_linear(c: u8) -> f32 {
+    let v = c.to_f32() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+priv fn to_srgb(v: f32) -> u8 {
+    let c = std.f32.clamp(v, 0.0, 1.0)
+    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+    (s * 255.0 + 0.5).to_u8()
+}
+
+/// Color and alpha of a picture from how it looks on white and on black. The window mixes light
+/// in linear values, so the difference between the two is what shines through.
+pub fn see_through(white: image.Image, black: image.Image) -> image.Image {
+    let table: Vec<f32> = [to_linear(i.to_u8()) for i in 0..256]
+    let out = Vec.filled<u8>(black.pixels.len(), 0u8)
+    for i in 0..black.pixels.len() / 4 {
+        let at = 4 * i
+        let gap: f32 = 0.0
+        for k in 0..3 { gap += table[white.pixels[at + k].to_u64()] - table[black.pixels[at + k].to_u64()] }
+        let alpha = std.f32.clamp(1.0 - gap / 3.0, 0.0, 1.0)
+        let a8 = (alpha * 255.0 + 0.5).to_u8()
+        if a8 == 0 { continue }
+        for k in 0..3 { out[at + k] = if a8 == 255 { black.pixels[at + k] } else { to_srgb(table[black.pixels[at + k].to_u64()] / alpha) } }
+        out[at + 3] = a8
+    }
+    image.Image { w: black.w, h: black.h, pixels: out }
+}
+
+pub fn App.png(mut a: App) -> Vec<u8> needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc } fails { ExportProblem } {
+    a.export.format = .Png
+    let shot = render_sheet(mut a)?
+    match try image.png_encode(shot) { .Ok(png) => png, .Err(_) => fail .NotEncoded }
+}
+
+pub fn App.save_png(mut a: App, path: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    match try a.png() {
+        .Ok(png) => { let _ = a.write_file(path, png, "Exported") }
+        .Err(p) => a.fail_with(p.text())
+    }
+}
+
+pub fn App.copy_png(mut a: App) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    match try a.png() {
+        .Ok(png) => a.say(if clipboard_put_png(png) { "Copied as PNG (${size_text(png.len())})" } else { "This desktop has no image clipboard. Install wl-clipboard or xclip, or export to a file" })
+        .Err(p) => a.fail_with(p.text())
+    }
+}

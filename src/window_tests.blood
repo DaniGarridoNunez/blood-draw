@@ -1,0 +1,501 @@
+/// Tests for what surrounds the board: tooltips, the clipboard between windows, many images and
+/// the app's own file browser.
+namespace blood_draw
+
+/// Every control of the last frame that describes itself as a button, with its label.
+priv fn buttons(w: ui.Scene<Msg>) -> Vec<(ui.Id, str)> {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let out: Vec<(ui.Id, str)> = []
+    for n in nodes {
+        if n.role != ui.engine.Role.Button.raw() { continue }
+        let from = n.label_at.to_u64()
+        out.push((ui.Id { bits: n.id }, std.text.from_utf8_lossy(bytes[from..from + n.label_len.to_u64()])))
+    }
+    out
+}
+
+test "every button in the window has a tooltip with its name and key" {
+    for mac in [false, true] {
+        let r = Rig.open(Options { demo: true })
+        r.app.mac = mac
+        r.app.act(.SelectAll)
+        r.app.act(.ToggleMinimap)
+        r.redraw()
+        let all = buttons(r.scene)
+        assert all.len() > 45
+        for (id, label) in all {
+            assert !label.trim().is_empty()
+            let .Some(t) = tip_of(r.scene, id) else { assert label == "no tooltip"; return }
+            assert t.text == label && t.at.w > 0.0
+        }
+        let keys = if mac { ["Bring forward (⌘])", "Undo (⌘Z)"] } else { ["Bring forward (Ctrl+])", "Undo (Ctrl+Z)"] }
+        for text in ["Rectangle (R / 2)", keys[0].clone(), keys[1].clone(), "Menu", "Distribute horizontally", "Hachure"] {
+            assert all.any({ x => x.1 == text })
+        }
+    }
+}
+
+/// A turn of the window's loop for the tooltip.
+priv fn Rig.rest(mut r: Rig, mut h: Hover, ms: u64) {
+    if h.tick(mut r.app, r.scene, ms * 1000000) { r.redraw() }
+}
+
+test "the tooltip waits, then stays under its control until a press or the pointer leaves" {
+    let r = Rig.open(Options {})
+    let h = Hover {}
+    let tip = ui.key("root").child("tip").child("box")
+    let at = r.find("bottom/zoom/in")
+    r.rest(mut h, 1000)
+    r.input(.Move { x: at.x, y: at.y })
+    r.rest(mut h, 1010)
+    r.rest(mut h, 1400)
+    assert r.app.tip.is_none()
+    r.rest(mut h, 1470)
+    assert r.app.tip is .Some(t) && t.text.starts_with("Zoom in (")
+    // At the bottom of the window it opens above, and it stays inside.
+    let .Some(box) = r.scene.rect_of(tip) else { assert false; return }
+    assert box.y + box.h < at.y && box.x >= 0.0 && box.y >= 0.0
+    // It is the same control, so nothing is drawn again.
+    assert !h.tick(mut r.app, r.scene, 9000000000)
+    h.quiet = true
+    r.rest(mut h, 9100)
+    assert r.app.tip.is_none() && r.scene.rect_of(tip).is_none()
+    r.rest(mut h, 12000)
+    assert r.app.tip.is_none()
+    let next = r.find("bottom/zoom/out")
+    r.input(.Move { x: next.x, y: next.y })
+    r.rest(mut h, 12100)
+    r.rest(mut h, 12600)
+    assert r.app.tip is .Some(t) && t.text.starts_with("Zoom out")
+    r.input(.Move { x: 700.0, y: 500.0 })
+    r.rest(mut h, 12610)
+    assert r.app.tip.is_none()
+    // The board itself has none, and an open menu hides them all.
+    r.rest(mut h, 19000)
+    assert r.app.tip.is_none()
+    for k in [ui.engine.EV_DOWN, ui.engine.EV_SCROLL, ui.engine.EV_KEY, ui.engine.EV_BLUR] { assert hides_tip(k) }
+    assert !hides_tip(ui.engine.EV_MOVE)
+}
+
+/// Copies the selection of `a` as the window does and gives the clipboard text.
+priv fn clip_of(mut a: App, folder: str) -> str needs { std.sys.Fs } {
+    a.act(.Copy)
+    a.requests.clear()
+    a.clip_text(.Some(folder.clone())) ?? ""
+}
+
+test "shapes, words and images go from one window to another" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let a = App { w: 1440.0, h: 900.0 }
+        let one = a.ed.doc.add(Element { kind: .Rectangle, x: 5000.0, y: 5000.0, w: 100.0, h: 80.0, text: "First" })
+        let two = a.ed.doc.add(Element { kind: .Ellipse, x: 5300.0, y: 5000.0, w: 100.0, h: 80.0, text: "Second" })
+        let link = Element { kind: .Arrow, start_binding: .Some(one), end_binding: .Some(two) }
+        link.set_world_points([pt(5100.0, 5040.0), pt(5300.0, 5040.0)])
+        let _ = a.ed.doc.add(link)
+        let photo = image.png_encode(quarters(16))?
+        let _ = a.take_image("photo.png", photo.clone(), false)
+        a.act(.SelectAll)
+        let text = clip_of(mut a, dir)
+        assert text.starts_with("BLOOD_DRAW_CLIPBOARD_V1:")
+
+        let b = App { w: 1000.0, h: 700.0 }
+        assert b.take_clip(text, .Some(dir.clone()))
+        b.over_board = true
+        b.pointer = pt(400.0, 300.0)
+        b.act(.Paste)
+        assert b.requests == [Request.Paste { at: pt(400.0, 300.0) }]
+        b.handle(.PasteOwn(pt(400.0, 300.0)))
+        assert b.ed.doc.elements.len() == 4
+        let .Some(all) = b.ed.doc.extent(Set.new()) else { assert false; return }
+        assert all.center().dist(pt(400.0, 300.0)) < 0.5
+        assert b.ed.doc.elements[0].text == "First"
+        assert b.ed.doc.elements[2].start_binding == .Some(b.ed.doc.elements[0].id)
+        let .Some(id) = b.ed.doc.elements[3].image_asset_id else { assert false; return }
+        let .Some(asset) = b.assets.get(id) else { assert false; return }
+        assert asset.bytes == photo
+        assert words_of_clip(text, .Some(dir.clone())) == "First\nSecond"
+        // Off the board it lands in the middle of the view.
+        b.over_board = false
+        b.act(.Paste)
+        assert b.requests[1] == Request.Paste { at: b.world(b.middle()) }
+        // Other text, and a damaged copy, are not taken for elements.
+        assert !b.take_clip("plain words", .Some(dir.clone())) && words_of_clip("plain words", .None) == "plain words"
+        assert !b.take_clip("${CLIP_TAG}{\"type\":", .Some(dir.clone()))
+    }
+}
+
+test "a copy too large for the clipboard goes through a file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let a = App { w: 1440.0, h: 900.0 }
+        let _ = a.take_image("large.bmp", test_bmp(1300, 1000), false)
+        a.act(.SelectAll)
+        let text = clip_of(mut a, dir)
+        assert text.starts_with(CLIP_TAG) && text.len() < 200
+        let b = App { w: 1440.0, h: 900.0 }
+        assert b.take_clip(text, .Some(dir.clone()))
+        b.handle(.PasteOwn(Pt {}))
+        assert b.assets.assets[0].bytes == a.assets.assets[0].bytes
+        // The next large copy removes the file of this one.
+        a.ed.doc.elements[0].w += 1.0
+        let _ = clip_of(mut a, dir)
+        let files = std.sys.Fs.list(dir)?
+        assert files.len() == 1
+        let c = App {}
+        assert !c.take_clip(text, .Some(dir.clone()))
+    }
+}
+
+/// A board with `count` different images, 30 in a row, that all fit the window.
+priv fn wall(count: u64) -> App fails { ImageProblem, image.Error } {
+    let a = App { w: 1200.0, h: 900.0 }
+    for i in 0..count {
+        let px: Vec<u8> = []
+        for _ in 0..16 { for v in [(i % 256).to_u8(), (i / 256).to_u8(), 9u8, 255] { px.push(v) } }
+        let id = a.assets.add_checked("p$i.png", image.png_encode(image.Image { w: 4, h: 4, pixels: px })?)?
+        let _ = a.ed.doc.add(Element { kind: .Image, x: (i % 30).to_f32() * 40.0, y: (i / 30).to_f32() * 40.0, w: 30.0, h: 30.0, image_asset_id: .Some(id) })
+    }
+    a.replan()
+    a
+}
+
+test "more images than the window holds cost nothing while nothing moves" {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } {
+        for count in [193u64, 300] {
+            let sh = ui.Window.open(400.0, 300.0, "test", .Light, .Headless { scale: .Scale1x })
+            assert sh.is_open()
+            defer sh.close()
+            let a = wall(count)?
+            let first = load_textures(mut a, mut sh)
+            assert first.changed && !first.complete
+            assert a.textures.len() == MAX_TEXTURES
+            assert a.toast.contains("$count images")
+            let (runs, uploads) = (a.textures.runs, a.textures.uploads)
+            a.toast = ""
+            for _ in 0..200 {
+                let again = load_textures(mut a, mut sh)
+                assert !again.changed && !again.complete
+            }
+            // Planning again, as a moving pointer does, changes nothing either.
+            for _ in 0..20 {
+                a.replan()
+                assert !load_textures(mut a, mut sh).changed
+            }
+            assert a.textures.runs == runs && a.textures.uploads == uploads
+            assert a.toast.is_empty()
+            // Away and back: what is seen gets its texture, and the board comes to rest again.
+            a.ed.cam = Camera { x: 0.0, y: 0.0, zoom: 4.0 }
+            a.replan()
+            assert load_textures(mut a, mut sh).complete
+            for k in a.scene.images() { assert !a.textures.find(k).is_none() }
+            a.ed.cam = Camera {}
+            a.replan()
+            let _ = load_textures(mut a, mut sh)
+            let after = a.textures.uploads
+            for _ in 0..50 { assert !load_textures(mut a, mut sh).changed }
+            assert a.textures.uploads == after && a.toast.is_empty()
+        }
+    }
+}
+
+test "several images are inserted side by side as one step" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let paths: Vec<str> = []
+        for i in 0..4 {
+            paths.push("$dir/p$i.png")
+            std.sys.Fs.write(paths[i], image.png_encode(quarters(16 + 4 * i.to_u32()))?)?
+        }
+        std.sys.Fs.write("$dir/bad.png", std.bytes.of_str("no picture"))?
+        paths.push("$dir/bad.png")
+        let a = App { w: 1440.0, h: 900.0 }
+        a.answer(.InsertImage, .Paths(paths))
+        settle(mut a)
+        let e = a.ed.doc.elements
+        assert e.len() == 4 && a.ed.selection.len() == 4
+        for i in 1..4 {
+            let step = e[i].center().sub(e[i - 1].center())
+            assert step.x > 10.0 && step.y > 10.0
+        }
+        assert a.toast == "Inserted 4 images. 1 could not be read"
+        assert a.ed.history.undo.len() == 1
+        assert a.image_folder == dir
+        // One after the other also steps aside.
+        let b = App { w: 1440.0, h: 900.0 }
+        for i in 0..2 { let _ = b.load_image("$dir/p$i.png", false) }
+        assert b.ed.doc.elements[0].center().dist(b.ed.doc.elements[1].center()) > 10.0
+    }
+}
+
+/// Opens the browser for `job` in a folder with forty images.
+priv fn browse(dir: str, job: FileJob) -> Rig needs { ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, image.Error } {
+    let png = image.png_encode(quarters(8))?
+    std.sys.Fs.make_dir_all("$dir/Album")?
+    for i in 0..40 { std.sys.Fs.write("$dir/p${i + 10}.png", png)? }
+    std.sys.Fs.write("$dir/zebra.png", image.png_encode(quarters(64))?)?
+    let r = Rig.open(Options { w: 1000.0, h: 680.0 })
+    r.app.folder = dir.clone()
+    r.app.open_picker(job)
+    r.settle()
+    r
+}
+
+test "the arrow keys scroll the file list with the chosen row and Enter takes it" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let r = browse(dir, .InsertImage)?
+        for i in 0..30 {
+            r.key(.Down, ui.Mods {})
+            let p = r.app.picker
+            assert p.selected == .Some(i)
+            // The row is on the screen, inside the list.
+            let .Some(row) = r.scene.rect_of(row_path(p, p.entries[i].name)) else { assert false; return }
+            let .Some(list) = r.scene.rect_of(ui.key("root").child("modal").child("frame").child("card").child("list")) else { assert false; return }
+            assert row.y >= list.y && row.y + row.h <= list.y + list.h
+        }
+        for _ in 0..28 { r.key(.Up, ui.Mods {}) }
+        assert r.app.picker.selected == .Some(1) && r.app.picker.first <= 1
+        assert r.app.picker.entries[1].name == "p10.png"
+        r.key(.Enter, ui.Mods {})
+        r.settle()
+        assert r.app.overlay is .None
+        assert r.app.ed.doc.elements.len() == 1 && r.app.toast.starts_with("Inserted p10.png")
+        // A typed path goes first again.
+        let s = browse(dir, .InsertImage)?
+        s.key(.Down, ui.Mods {})
+        s.app.handle(.Files(.Path("Album")))
+        s.redraw()
+        s.key(.Enter, ui.Mods {})
+        s.settle()
+        assert s.app.picker.folder == "$dir/Album"
+    }
+}
+
+test "the wheel scrolls the file list and several files are chosen with Ctrl and Shift" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let r = browse(dir, .InsertImage)?
+        let list = r.find("modal/frame/card/list")
+        r.input(.Wheel { x: list.x, y: list.y, dy: 90.0 })
+        assert r.app.picker.first == 3
+        r.input(.Wheel { x: list.x, y: list.y, dy: 90000.0 })
+        assert r.app.picker.first + r.app.list_rows() == r.app.picker.entries.len()
+        r.app.handle(.Files(.Press { ix: 2, clicks: 1, mods: ui.Mods {} }))
+        r.app.handle(.Files(.Press { ix: 4, clicks: 1, mods: ui.Mods { cmd: true } }))
+        assert r.app.picker.marked == [2u64, 4]
+        r.app.handle(.Files(.Press { ix: 6, clicks: 1, mods: ui.Mods { shift: true } }))
+        assert r.app.picker.marked == [2u64, 4, 5, 6]
+        r.app.handle(.Files(.Confirm))
+        r.settle()
+        assert r.app.ed.doc.elements.len() == 4
+    }
+}
+
+test "files are sorted by name or by size and a new folder is made and opened" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let r = browse(dir, .SaveAs)?
+        r.click("modal/frame/card/places/only-Images")
+        assert names(r.app.picker)[1] == "p10.png"
+        r.click("modal/frame/card/buttons/sort")
+        assert names(r.app.picker)[0] == "Album" && names(r.app.picker)[1] == "zebra.png"
+        r.click("modal/frame/card/buttons/sort")
+        assert names(r.app.picker)[1] == "p10.png"
+        r.click("modal/frame/card/buttons/new-folder")
+        r.app.handle(.Files(.FolderName("Plans/2027")))
+        r.app.handle(.Files(.MakeFolder))
+        assert !r.app.picker.error.is_empty()
+        r.app.handle(.Files(.FolderName("Plans 2027")))
+        r.redraw()
+        r.key(.Enter, ui.Mods {})
+        r.settle()
+        assert r.app.picker.folder == "$dir/Plans 2027"
+        assert r.app.picker.new_folder.is_none()
+        assert std.sys.Fs.exists("$dir/Plans 2027")?
+    }
+}
+
+test "typing in the save window replaces the stem and keeps the ending" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        for (job, before, after) in [(FileJob.SaveAs, "drawing.bdraw", "roadmap.bdraw"), (.ExportPng, "drawing.png", "roadmap.png"), (.ExportSvg, "drawing.svg", "roadmap.svg")] {
+            let r = Rig.open(Options { demo: true })
+            r.app.folder = dir.clone()
+            r.app.open_picker(job)
+            r.settle()
+            // The next message of the window moves the focus into the name field.
+            ui.dispatch_with(mut r.scene, mut r.app, .Files(.Path(r.app.picker.folder.clone())), draw, on)
+            r.show()
+            assert r.app.picker.name.value == before
+            r.text("roadmap")
+            assert r.app.picker.name.value == after
+        }
+    }
+}
+
+test "the folders of a Linux desktop in another language are found" {
+    let named = "# made by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$$HOME/Escritorio\"\nXDG_DOCUMENTS_DIR=\"/data/Documentos\"\nXDG_DOWNLOAD_DIR=\"$$HOME/Descargas\"\nXDG_PICTURES_DIR=\"$$HOME/\"\n"
+    let found = user_places(named, "/home/ana")
+    assert std.text.join([p.path.clone() for p in found], " ") == "/home/ana/Escritorio /data/Documentos /home/ana/Descargas /home/ana/Pictures"
+    assert found[0].label == "Escritorio"
+    assert std.text.join([p.label.clone() for p in user_places("", "/Users/ana")], " ") == "Desktop Documents Downloads Pictures"
+}
+
+priv fn rect_at(r: Rig, path: str) -> ui.Rect {
+    let id = ui.key("root")
+    for k in path.split("/") { id = id.child(k) }
+    let .Some(box) = r.scene.rect_of(id) else { assert path == "missing"; return ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    box
+}
+
+test "document, edit status and all fourteen dock controls fit the workspace" {
+    for mac in [false, true] {
+        for (w, h) in [(1440.0f32, 900.0f32), (1280.0, 800.0), (900.0, 600.0)] {
+            let r = Rig.open(Options { demo: true, w, h })
+            r.app.mac = mac
+            r.app.board_name = "architecture planning for December 2026.bdraw"
+            r.app.saved_rev = std.u64.MAX
+            r.redraw()
+            let root = ui.key("root")
+            let menu = rect_at(r, "document/card")
+            let file = rect_at(r, "document/card/menu/name")
+            let edited = rect_at(r, "document/card/menu/edited")
+            let bar = rect_at(r, "toolbar/bar")
+            let zoom = rect_at(r, "bottom/zoom")
+            let history = rect_at(r, "bottom/history")
+            let tools = rect_at(r, "utilities/card")
+            assert menu.y >= (if mac { 40.0 } else { 16.0 }) && tools.y == menu.y
+            assert menu.x == 16.0 && file.w > 60.0 && file.x + file.w < edited.x && edited.w > 0.0
+            assert edited.x + edited.w < menu.x + menu.w && tools.x + tools.w <= w
+            assert bar.x > 0.0 && bar.x + bar.w < w && bar.y + bar.h <= h - 15.0
+            if w == 900.0 {
+                assert menu.x + menu.w < zoom.x && zoom.x + zoom.w < history.x
+                assert history.x + history.w < tools.x && zoom.y == menu.y
+            } else {
+                assert zoom.x + zoom.w < bar.x && bar.x + bar.w < history.x
+            }
+            let last = bar.x
+            for i in 0..=TOOLBAR.len() {
+                let key = root.child("toolbar").child("bar").child("tool").index(i)
+                let .Some(button) = r.scene.rect_of(key) else { assert false; return }
+                assert button.x >= last && button.w >= 50.0 && button.y > bar.y && button.y + button.h < h
+                assert r.scene.rect_of(key.child("name")).is_some()
+                last = button.x + button.w
+            }
+            r.app.mark_saved()
+            r.redraw()
+            assert r.scene.rect_of(root.child("document").child("card").child("menu").child("edited")).is_none()
+        }
+    }
+}
+
+test "a message from before the first frame stays until its own time is over" {
+    let r = Rig.open(Options {})
+    // As at the start of a window: the scene is at 0, and the first tick has the time of the system.
+    r.app.clock_runs = false
+    r.app.say("Zen mode on")
+    ui.dispatch_with(mut r.scene, mut r.app, .Refresh, draw, on)
+    let late: u64 = 5000000000000
+    r.input(.Tick { now_ns: late })
+    assert r.app.toast == "Zen mode on"
+    r.app.clock_runs = true
+    ui.dispatch_with(mut r.scene, mut r.app, .Refresh, draw, on)
+    r.input(.Tick { now_ns: late + 1000000000 })
+    assert r.app.toast == "Zen mode on"
+    r.input(.Tick { now_ns: late + 9000000000 })
+    assert r.app.toast.is_empty()
+}
+
+test "the board has the keys again after the file window of the Mac" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory, std.sys.Host, std.os.Libc } {
+        provide { std.sys.Env.Test } {
+            let sh = ui.Window.open(400.0, 300.0, "test", .Light, .Headless { scale: .Scale1x })
+            defer sh.close()
+            let x = Outside {}
+            let a = App { w: 1440.0, h: 900.0, mac: true }
+            a.ask(.SaveAs, mut sh, mut x)
+            assert a.focus == .Some(Focus.Board) && a.requests.is_empty()
+            a.focus = .None
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/Users/me/plan.bdraw"))
+            a.ask(.SaveAs, mut sh, mut x)
+            assert a.focus == .Some(Focus.Board) && a.requests == [Request.Save("/Users/me/plan.bdraw")]
+            // The app's own browser keeps the focus for its field.
+            ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+            a.ask(.SaveAs, mut sh, mut x)
+            assert a.overlay is .Files && a.focus == .Some(Focus.FileName)
+            x.end(a)
+        }
+    }
+}
+
+test "a copy the clipboard refused counts only until something else is copied" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let a = App { clip_lost: true, clip_seen: "old words" }
+            assert a.own_copy_counts("old words") && a.clip_lost
+            assert !a.own_copy_counts("new words") && !a.clip_lost
+            // Going back to the old text does not bring the lost copy back.
+            assert !a.own_copy_counts("old words")
+            // An empty clipboard that stays empty is not news.
+            let b = App { clip_lost: true }
+            assert b.own_copy_counts("") && !b.own_copy_counts("new words")
+        }
+    }
+}
+
+@target(os: "linux")
+test "a picture copied elsewhere goes before a copy the clipboard refused" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        fake_program(dir, "wl-paste", "case \"$$*\" in *image/png*) /bin/cat $dir/clip;; *) exit 1;; esac")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", dir)
+            std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-0")
+            let a = App { clip_lost: true, clip_seen: clip_mark("") }
+            assert a.clip_seen.is_empty() && a.own_copy_counts("")
+            std.sys.Fs.write("$dir/clip", image.png_encode(quarters(16))?)?
+            assert !a.own_copy_counts("")
+            // The same holds for one picture after another.
+            let b = App { clip_lost: true, clip_seen: clip_mark("") }
+            assert b.own_copy_counts("")
+            std.sys.Fs.write("$dir/clip", image.png_encode(quarters(32))?)?
+            assert !b.own_copy_counts("")
+        }
+    }
+}
+
+test "the fade and the bar of the menu lie on its card in a small window" {
+    for mac in [false, true] {
+        let r = Rig.open(Options { w: 900.0, h: 430.0 })
+        r.app.mac = mac
+        r.app.act(.SelectAll)
+        r.app.act(.OpenMenu)
+        r.redraw()
+        let frame = ui.key("root").child("modal").child("frame")
+        let .Some(card) = r.scene.rect_of(frame.child("card")) else { assert false; return }
+        let .Some(body) = r.scene.rect_of(frame.child("card").child("body")) else { assert false; return }
+        let .Some(area) = r.scene.rect_of(ui.key("root").child("menu-marks").child("area")) else { assert false; return }
+        assert area.x == card.x + 1.0 && area.x + area.w == card.x + card.w - 1.0
+        assert area.y == body.y && area.h == body.h
+    }
+}

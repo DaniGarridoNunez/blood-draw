@@ -1,0 +1,616 @@
+/// The running app: the editor plus everything that is only true while a window is open, and the
+/// one function that turns a message into the next state.
+namespace blood_draw
+
+@derive(Copy, Eq, Show)
+pub enum Overlay {
+    None
+    Menu
+    Context { x: f32, y: f32 }
+    Palette
+    Find
+    Shortcuts
+    Export
+    Files
+    /// The palette and the hex field for one color of the look.
+    Color(ColorSlot)
+    /// Asks what to do with changes before the drawing goes away.
+    Unsaved(After)
+    /// Asks before a file with the final name is replaced.
+    Replace
+    /// Offers the drawing that a crash left behind.
+    Restore
+}
+
+/// What waits until the changes of the drawing are saved or given up.
+@derive(Copy, Eq, Show)
+pub enum After { Exit, New, Reset, Open, OpenDropped }
+
+@derive(Copy, Eq, Show)
+pub enum ColorSlot { Stroke, Fill }
+
+@derive(Copy, Eq, Show)
+pub enum Cursor { Default, Crosshair, Grab, Grabbing, Move, ResizeEW, ResizeNS, ResizeDiagonal, Rotate, Text }
+
+@derive(Copy, Eq, Show)
+pub enum Focus { Board, Query, FilePath, FileName, FolderName, Hex }
+
+/// Work that reaches outside the app. The loop does these after every step.
+@derive(Eq, Show)
+pub enum Request {
+    CopyText(str)
+    /// Puts the copied elements on the clipboard, for this window and for others.
+    CopyElements
+    /// Text for the inline editor.
+    PasteText
+    /// Whatever the clipboard holds, for the board.
+    Paste { at: Pt }
+    /// Shows a file dialog.
+    Ask(FileJob)
+    OpenBoard(str)
+    Save(str)
+    /// Writes to a path whose ending was added after the user chose it, so it asks first when
+    /// that file exists.
+    Check { job: FileJob, path: str }
+    LoadImage { path: str, replace: bool }
+    /// Several images as one step, around `at` or the middle of the window.
+    LoadImages { paths: Vec<str>, at: Option<Pt> }
+    Export(str)
+    CopyPng
+    /// The rest are for the app's own file browser.
+    ListFolder(str)
+    ResolvePath(str)
+    SaveTo(str)
+    MakeFolder(str)
+}
+
+pub enum Msg {
+    Start
+    Down { x: f32, y: f32, button: ui.Button, clicks: u32, mods: ui.Mods }
+    Move { x: f32, y: f32, mods: ui.Mods }
+    Up { x: f32, y: f32, mods: ui.Mods }
+    Cancel
+    /// The pointer left the board for a panel or another window.
+    Leave
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: ui.Mods }
+    /// A pinch on the trackpad: how much larger the board gets, below 0 to zoom out.
+    Magnify { x: f32, y: f32, delta: f32 }
+    /// A double tap with two fingers on the trackpad.
+    SmartZoom { x: f32, y: f32 }
+    /// Something that can be dropped is over the window, or no longer.
+    DropHover { active: bool }
+    DropFiles { paths: Vec<str>, x: f32, y: f32 }
+    /// A picture dropped from a program that has no file for it.
+    DropPng { bytes: Vec<u8>, x: f32, y: f32 }
+    Space { down: bool }
+    Do(Action)
+    /// Typed text for the inline editor.
+    Type(str)
+    EditKey { key: ui.KeyIn, mods: ui.Mods }
+    /// Text that an input method is still composing. Empty when it gave up.
+    Compose { text: str, caret: u64 }
+    PasteText { text: str, at: Pt }
+    /// Pastes the elements copied last.
+    PasteOwn(Pt)
+    /// An edit of the hex field of the color window, and Enter in it.
+    Hex(ui.FieldChange)
+    HexDone
+    Query(str)
+    ShortcutTab(u64)
+    /// Moves the highlighted row of the palette or the current match of Find.
+    Pick { by: i64 }
+    RunPick
+    Opacity { to: f32, done: bool }
+    MinimapTo { x: f32, y: f32, done: bool }
+    Files(PickerMsg)
+    Toast(str)
+    ToastOver(u64)
+    /// Shows what a finished request changed.
+    Refresh
+}
+
+pub struct App {
+    pub ed: Editor = Editor {}
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub mac: bool = false
+    pub faces: Faces = Faces {}
+    /// The files of the bundled fonts, for every window that is opened.
+    pub fonts: Vec<str> = []
+    pub assets: AssetStore = AssetStore {}
+    pub textures: TextureCache = TextureCache {}
+    /// Device pixels per point of the window.
+    pub density: f32 = 1.0
+    pub overlay: Overlay = .None
+    pub shortcut_tab: u64 = 0
+    pub gesture: Gesture = .None
+    pub edit: Option<TextEdit> = .None
+    /// Undo steps of the open text.
+    pub typing: Typing = Typing {}
+    pub preedit: Option<Preedit> = .None
+    /// The app took the composed text itself, so the input method has to start over.
+    pub ime_restart: bool = false
+    /// Counts changes of text while typing, for the recovery file.
+    pub keystrokes: u64 = 0
+    pub pointer: Pt = Pt {}
+    /// The pointer is over the board and not over a panel.
+    pub over_board: bool = false
+    pub cursor: Cursor = .Default
+    pub space_held: bool = false
+    pub welcome: bool = true
+    pub panel_left: bool = false
+    pub query: str = ""
+    pub pick: u64 = 0
+    pub toast: str = ""
+    pub toast_serial: u64 = 0
+    /// The last toast that has a timer.
+    pub toast_timed: u64 = 0
+    /// Whether the scene has the time yet. It starts at 0 and jumps to the clock of the system with
+    /// the first poll, which would end every timer from before that at once.
+    pub clock_runs: bool = true
+    pub picker: Picker = Picker {}
+    pub export: ExportSpec = ExportSpec {}
+    /// Where Save writes. None until the drawing has a `.bdraw` file.
+    pub current_path: Option<str> = .None
+    pub board_name: str = ""
+    pub saved_rev: u64 = 0
+    pub saved_bg: CanvasBg = CanvasBg {}
+    /// What goes on once the drawing is saved.
+    pub after: Option<After> = .None
+    /// The drawing dropped last, for `After.OpenDropped`.
+    pub dropped: str = ""
+    pub drop_hover: bool = false
+    /// The window may close: nothing is left to save, or the user gave it up.
+    pub exit_approved: bool = false
+    /// The write that waits for an answer to `.Replace`.
+    pub pending: Option<(FileJob, str)> = .None
+    /// The drawing found in a recovery file, until the user takes it or not.
+    pub recovered: Option<Board> = .None
+    /// The folder a file dialog starts in, and the one for images.
+    pub folder: str = ""
+    pub image_folder: str = ""
+    /// The system clipboard did not take the last copy, so a paste uses the app's own.
+    pub clip_lost: bool = false
+    /// What the system clipboard held then. Something else there is newer than the app's own copy.
+    pub clip_seen: str = ""
+    /// Names the elements in `ed.clipboard` as they are on the system clipboard.
+    pub clip_id: str = ""
+    /// The look taken by Copy style.
+    pub style: Option<Look> = .None
+    /// Custom colors used last, newest first.
+    pub recent_colors: Vec<u32> = []
+    /// The hex field with its caret and selection.
+    pub hex_text: ui.TextField = ui.TextField {}
+    /// The background of an exported page.
+    pub paper: Ink = Ink { r: 255, g: 255, b: 255 }
+    /// A file could not be read or written.
+    pub failed: bool = false
+    pub guides: Vec<Guide> = []
+    /// The shape a dragged arrow end would attach to.
+    pub bind_hint: Option<u64> = .None
+    pub requests: Vec<Request> = []
+    pub focus: Option<Focus> = .None
+    pub scene: RenderPlan = RenderPlan {}
+    pub grid: VectorBatch = VectorBatch {}
+    pub marks: Vec<VectorBatch> = []
+    /// The light behind what Find has found.
+    pub glow: Vec<VectorBatch> = []
+    pub minimap: MinimapPlan = MinimapPlan {}
+    /// The scale the overview keeps while it is dragged, and where its window was grabbed.
+    pub map_drag: Option<MapDrag> = .None
+    pub tip: Option<Tip> = .None
+    /// How far the panels that scroll are scrolled, for their edges.
+    pub panel_scroll: ScrollCue = ScrollCue {}
+    pub menu_scroll: ScrollCue = ScrollCue {}
+    /// Counts plans, so work that depends on the scene is skipped while it stays the same.
+    pub plans: u64 = 0
+    /// The user was told that the board shows more images than the window holds.
+    pub crowded: bool = false
+}
+
+/// A tooltip and the control it belongs to, in screen points.
+@derive(Eq, Show)
+pub struct Tip { pub text: str, pub at: Bounds }
+
+@derive(Copy, Eq, Show)
+pub struct MapDrag { pub cam: Camera, pub grab: Pt }
+
+pub const MINIMAP_W: f32 = 200.0
+pub const MINIMAP_H: f32 = 132.0
+
+pub fn App.viewport(a: App) -> Viewport {
+    Viewport { cam: a.ed.cam, w: a.w, h: a.h, theme: a.ed.prefs.theme, density: a.density, draft: a.gesture is .Rotate { .. } | .Resize { .. } }
+ }
+
+pub fn App.middle(a: App) -> Pt { pt(a.w / 2.0, a.h / 2.0) }
+
+/// Rebuilds everything the board draws. `draw` runs for every input event, so it only reads this.
+pub fn App.replan(mut a: App) {
+    let view = a.viewport()
+    a.plans += 1
+    // What an input method composes is shown, but it is not in the drawing yet.
+    a.scene = if a.preedit.is_some() && a.typed() is .Some(y) { plan_scene(a.ed.doc.with(y.e), view) } else { plan_scene(a.ed.doc, view) }
+    a.grid = if a.ed.prefs.grid_visible { plan_grid(view) } else { VectorBatch {} }
+    a.minimap = if a.ed.prefs.minimap_visible { plan_minimap(a.ed.doc, view, MINIMAP_W, MINIMAP_H, match a.map_drag { .Some(m) => .Some(m.cam), .None => .None }) } else { MinimapPlan {} }
+    a.marks = plan_marks(a)
+    a.glow = plan_glow(a)
+}
+
+pub fn App.resize(mut a: App, w: f32, h: f32) -> bool {
+    if a.w == w && a.h == h { return false }
+    a.w = w
+    a.h = h
+    a.replan()
+    true
+}
+
+pub fn App.say(mut a: App, text: str) {
+    a.toast = text.clone()
+    a.toast_serial += 1
+}
+
+/// Applies one message.
+pub fn App.handle(mut a: App, move msg: Msg) {
+    // A hover changes only the marks around the pointer, not the scene.
+    let scene_kept = (msg is .Move { .. } && a.gesture is .None) || msg is .Leave | .DropHover { .. }
+    match move msg {
+        .Start => a.focus = .Some(.Board)
+        .Down { x, y, button, clicks, mods } => a.pointer_down(pt(x, y), button, clicks, mods)
+        .Move { x, y, mods } => {
+            a.over_board = true
+            a.pointer_move(pt(x, y), mods)
+        }
+        .Leave => a.over_board = false
+        .Up { x, y, mods } => a.pointer_up(pt(x, y), mods)
+        .Cancel => if a.gesture is .Path { .. } { a.finish_path() } else { a.cancel_gesture() }
+        .Wheel { x, y, dx, dy, mods } => a.wheel(pt(x, y), dx, dy, mods)
+        .Magnify { x, y, delta } => a.pinch(pt(x, y), delta)
+        .SmartZoom { x, y } => a.smart_zoom(pt(x, y))
+        .DropHover { active } => a.drop_hover = active
+        .DropFiles { paths, x, y } => a.drop_files(paths, pt(x, y))
+        .DropPng { bytes, x, y } => if a.takes_drop() { let _ = a.take_image("dropped.png", move bytes, false, .Some(a.world(pt(x, y)))) }
+        .Space { down } => {
+            a.space_held = down
+            a.cursor = a.cursor_at(a.pointer)
+        }
+        .Do(action) => a.act(action)
+        .Type(text) => a.type_text(text)
+        .EditKey { key, mods } => a.edit_key(key, mods)
+        .Compose { text, caret } => if a.edit.is_some() { a.preedit = if text.is_empty() { .None } else { .Some(Preedit { text, caret }) } }
+        .PasteText { text, at } => a.paste_text(text, at)
+        .PasteOwn(at) => a.paste_own(at)
+        .Hex(change) => a.type_hex(change)
+        .HexDone => a.finish_hex()
+        .Files(m) => a.pick_file(move m)
+        .Refresh => ()
+        .ShortcutTab(tab) => a.shortcut_tab = tab
+        .Query(text) => {
+            a.query = text
+            a.pick = 0
+            if a.overlay is .Find { a.show_match() }
+        }
+        .Pick { by } => a.move_pick(by)
+        .RunPick => {
+            if a.overlay is .Find { a.move_pick(1) } else {
+                let found = search_commands(a.query)
+                if a.pick < found.len() { a.act(found[a.pick].action) }
+            }
+        }
+        .Opacity { to, done } => {
+            a.ed.begin()
+            a.ed.set_look(.Opacity(std.f32.round(to * 20.0) / 20.0))
+            // The inline editor holds the change open until typing ends.
+            if done && a.edit.is_none() { a.ed.commit() }
+        }
+        .MinimapTo { x, y, done } => a.drag_minimap(pt(x, y), done)
+        .Toast(text) => a.say(text)
+        .ToastOver(serial) => if serial == a.toast_serial { a.toast = "" }
+    }
+    if scene_kept { a.marks = plan_marks(a) } else { a.replan() }
+}
+
+/// Moves the board with the overview. The scale of the overview stays as it was when the drag
+/// began, so the board follows the pointer evenly and stops at the edge of the overview.
+priv fn App.drag_minimap(mut a: App, p: Pt, done: bool) {
+    let held = match a.map_drag {
+        .Some(m) => m
+        .None => {
+            let window = a.minimap.window
+            // A press on the window grabs it where it is; a press elsewhere brings it there.
+            MapDrag { cam: a.minimap.cam, grab: if window.contains(p) { p.sub(window.center()) } else { Pt {} } }
+        }
+    }
+    let c = held.cam.to_world(p.sub(held.grab))
+    a.ed.cam.x = c.x - a.w / a.ed.cam.zoom / 2.0
+    a.ed.cam.y = c.y - a.h / a.ed.cam.zoom / 2.0
+    a.map_drag = if done { .None } else { .Some(held) }
+}
+
+/// Whether a command leaves or saves the drawing, so a drag in progress counts and is not undone.
+priv fn Action.settles(action: Action) -> bool { action is .Quit | .New | .AskReset | .OpenFile | .Save | .SaveAs }
+
+/// Whether a command leaves the inline editor open: styling, saving and zooming do.
+priv fn Action.keeps_typing(action: Action) -> bool { action is .Set(_) | .MoveInspector | .OpenColor(_) | .Save | .ReplaceFile | .ZoomIn | .ZoomOut | .ZoomReset }
+
+/// Says that the selection cannot change when all of it is locked.
+priv fn App.refuses_locked(mut a: App) -> bool {
+    if !a.ed.all_locked() { return false }
+    a.say("Locked elements stay as they are. Unlock them first")
+    true
+}
+
+priv fn App.say_switch(mut a: App, name: str, on: bool) { a.say("$name ${if on { "on" } else { "off" }}") }
+
+/// Runs a command from a key, a button or the palette.
+pub fn App.act(mut a: App, action: Action) {
+    a.tip = .None
+    if a.gesture is .Path { .. } {
+        a.finish_path()
+        if action is .Dismiss | .EditText { return }
+    }
+    if action.settles() { a.settle_drag() } else { a.cancel_gesture() }
+    let was = a.overlay
+    a.overlay = .None
+    a.focus = .Some(.Board)
+    // Dismiss closes a window over the open text before it ends the text itself.
+    let closes = action is .Dismiss && !(was is .None)
+    if a.edit.is_some() && !action.keeps_typing() && !closes {
+        a.finish_edit()
+        if action is .Dismiss { return }
+    }
+    match action {
+        .Use(t) => a.use_tool(t)
+        .ToggleToolLock => {
+            a.ed.tool_locked = !a.ed.tool_locked
+            a.say_switch("Tool lock", a.ed.tool_locked)
+        }
+        .Undo => if !a.ed.undo() { a.say("Nothing to undo") }
+        .Redo => if !a.ed.redo() { a.say("Nothing to redo") }
+        .Copy => if a.ed.copy_selected() {
+            a.requests.push(.CopyElements)
+            a.say("Copied")
+        }
+        .Cut => if !a.refuses_locked() && a.ed.copy_free() {
+            a.requests.push(.CopyElements)
+            let _ = a.ed.delete_selected()
+        }
+        .Paste => a.requests.push(.Paste { at: if was is .Context { x, y } { a.world(pt(x, y)) } else { a.paste_place() } })
+        .Duplicate => a.ed.duplicate(pt(PASTE_STEP, PASTE_STEP))
+        .Delete => if !a.refuses_locked() { let _ = a.ed.delete_selected() }
+        .SelectAll => {
+            a.ed.tool = .Select
+            a.ed.select_all()
+        }
+        .Group => if a.ed.group() { a.say("Grouped") }
+        .Ungroup => if a.ed.ungroup() { a.say("Ungrouped") }
+        .ToggleLock => if !a.ed.selection.is_empty() { a.say(if a.ed.toggle_lock() { "Locked. Right-click to unlock" } else { "Unlocked" }) }
+        .Order(to) => if !a.refuses_locked() { a.ed.reorder(to) }
+        .Align(to) => if !a.refuses_locked() { a.ed.align(to) }
+        .Distribute(axis) => if !a.refuses_locked() && !a.ed.distribute(axis) { a.say("Select three or more elements to space them out") }
+        .CopyStyle => if !a.ed.selection.is_empty() {
+            a.style = .Some(a.ed.shown_look())
+            a.say("Style copied")
+        }
+        .PasteStyle => match a.style {
+            .Some(look) => if !a.ed.selection.is_empty() && !a.refuses_locked() { a.ed.apply_look(look) }
+            .None => a.say("Copy a style first")
+        }
+        .Set(edit) => {
+            // The next element still takes it, so this only tells why the selection stays.
+            let _ = a.refuses_locked()
+            let own = a.edit.is_none()
+            if own { a.ed.begin() }
+            a.ed.set_look(edit)
+            a.ed.doc.reroute(a.ed.free_ids())
+            if own { a.ed.commit() }
+            if was is .Color(slot) { a.picked_color(slot, edit) }
+        }
+        .OpenColor(slot) => a.open_color(slot)
+        .ZoomIn => a.ed.cam.zoom_to(zoom_step(a.ed.cam.zoom, true), a.middle())
+        .ZoomOut => a.ed.cam.zoom_to(zoom_step(a.ed.cam.zoom, false), a.middle())
+        .ZoomReset => a.ed.cam.zoom_to(1.0, a.middle())
+        .ZoomFit => a.fit(Set.new())
+        .ZoomSelection => a.fit(a.ed.selection.clone())
+        .ToggleGrid => {
+            a.ed.prefs.grid_visible = !a.ed.prefs.grid_visible
+            a.say_switch("Grid", a.ed.prefs.grid_visible)
+        }
+        .ToggleSnap => {
+            a.ed.prefs.snap_to_grid = !a.ed.prefs.snap_to_grid
+            a.say_switch("Snap to grid", a.ed.prefs.snap_to_grid)
+        }
+        .ToggleGuides => {
+            a.ed.prefs.smart_guides = !a.ed.prefs.smart_guides
+            a.say_switch("Smart guides", a.ed.prefs.smart_guides)
+        }
+        .ToggleMinimap => a.ed.prefs.minimap_visible = !a.ed.prefs.minimap_visible
+        .MoveInspector => a.panel_left = !a.panel_left
+        .ToggleZen => {
+            a.ed.prefs.zen_mode = !a.ed.prefs.zen_mode
+            a.say(if a.ed.prefs.zen_mode { "Zen mode on. Press ${zen_chord().label(a.mac)} to leave" } else { "Zen mode off" })
+        }
+        .UseTheme(t) => a.ed.prefs.theme = t
+        .ToggleTheme => a.ed.prefs.theme = if a.ed.prefs.theme is .Dark { .Light } else { .Dark }
+        .Background(ix) => if a.ed.prefs.theme is .Dark { a.ed.prefs.bg.dark = ix } else { a.ed.prefs.bg.light = ix }
+        .OpenMenu => a.overlay = if was is .Menu { .None } else { .Menu }
+        .OpenPalette => a.open_search(.Palette)
+        .OpenFind => a.open_search(.Find)
+        .OpenShortcuts => a.overlay = .Shortcuts
+        .New => a.leave(.New)
+        .AskReset => a.leave(.Reset)
+        .Quit => a.leave(.Exit)
+        .SaveAndGo => if was is .Unsaved(after) {
+            a.after = .Some(after)
+            a.push_save()
+        }
+        .GoWithoutSaving => if was is .Unsaved(after) { a.go_on(after) }
+        .ReplaceFile => if std.mem.replace(mut a.pending, .None) is .Some((job, path)) { a.requests.push(job.write(path)) }
+        .RestoreWork => a.restore_work()
+        .DropWork => a.recovered = .None
+        .Dismiss => {
+            if !(was is .None) {
+                // Closing a question or the file browser also gives up what waited for it.
+                a.after = .None
+                a.pending = .None
+                if was is .Color(slot) { a.close_color(slot) }
+                return
+            }
+            if a.ed.tool is .Select { a.ed.selection.clear() } else { a.use_tool(.Select) }
+        }
+        .EditText => if a.ed.single() is .Some(i) && a.ed.doc.elements[i].kind.has_text() && !a.refuses_locked() {
+            let id = a.ed.doc.elements[i].id
+            a.edit_element(id, 0, a.ed.doc.elements[i].text.len())
+        }
+        .Nudge { dx, dy } => if !a.refuses_locked() { a.ed.nudge(pt(dx, dy)) }
+        .OpenFile => a.leave(.Open)
+        .Save => {
+            // What an input method shows is saved too.
+            if std.mem.replace(mut a.preedit, .None) is .Some(p) {
+                a.type_text(p.text)
+                a.ime_restart = true
+            }
+            a.push_save()
+        }
+        .SaveAs => a.requests.push(.Ask(.SaveAs))
+        .InsertImage => a.requests.push(.Ask(.InsertImage))
+        .ReplaceImage => if a.ed.any_selected({ e => e.kind is .Image }) { a.requests.push(.Ask(.ReplaceImage)) }
+        .ExportPng | .ExportSvg => {
+            a.export.format = if action is .ExportPng { .Png } else { .Svg }
+            a.export.selection_only = !a.ed.selection.is_empty() && a.export.selection_only
+            a.overlay = .Export
+        }
+        .SetExport(edit) => {
+            a.export.set(edit)
+            a.overlay = .Export
+        }
+        .RunExport => a.requests.push(.Ask(if a.export.format is .Png { .ExportPng } else { .ExportSvg }))
+        .CopyPng => a.requests.push(.CopyPng)
+        .ToggleImageBorder => {
+            let on = a.ed.any_selected({ e => e.kind is .Image && !e.image_border })
+            a.ed.edit_images { mut e => e.image_border = on }
+        }
+        .Flip(axis) => a.ed.edit_images { mut e => e.mirror(axis) }
+        .RotateQuarter => a.ed.edit_images { mut e => e.angle = std.f32.rem_euclid(e.angle + std.f32.HALF_PI, std.f32.TAU) }
+        .ResetImage => a.reset_images()
+    }
+}
+
+/// The board place a paste goes to: under the pointer, or the middle of the window when the
+/// pointer is somewhere else.
+priv fn App.paste_place(a: App) -> Pt { a.world(if a.over_board { a.pointer } else { a.middle() }) }
+
+priv fn App.paste_own(mut a: App, at: Pt) {
+    if !a.ed.paste(at) { a.say("The clipboard is empty") }
+    a.ed.tool = .Select
+    a.welcome = false
+}
+
+/// Writes to the known file, or asks for one.
+priv fn App.push_save(mut a: App) {
+    let next: Request = match a.current_path { .Some(p) => .Save(p.clone()), .None => .Ask(.SaveAs) }
+    a.requests.push(next)
+}
+
+/// Puts the selected images back to one board unit per pixel, upright and unmirrored.
+priv fn App.reset_images(mut a: App) {
+    let sizes: Map<u64, Pt> = Map.new()
+    for x in a.assets.assets { sizes.insert(x.id, pt(x.w.to_f32(), x.h.to_f32())) }
+    a.ed.edit_images { mut e =>
+        if e.image_asset_id is .Some(id) && sizes.lookup(id) is .Some(size) {
+            let c = e.center()
+            let part = e.crop ?? Crop {}
+            let w = size.x * part.w
+            let h = size.y * part.h
+            e.set_bounds(Bounds { x: c.x - w / 2.0, y: c.y - h / 2.0, w, h })
+        }
+        e.angle = 0.0
+        e.flip_h = false
+        e.flip_v = false
+    }
+}
+
+pub fn App.use_tool(mut a: App, t: Tool) {
+    if t is .Image {
+        a.requests.push(.Ask(.InsertImage))
+        return
+    }
+    a.ed.tool = t
+    if !(t is .Select | .Hand) { a.ed.selection.clear() }
+    a.cursor = a.cursor_at(a.pointer)
+}
+
+priv fn App.open_search(mut a: App, o: Overlay) {
+    a.overlay = o
+    a.query = ""
+    a.pick = 0
+    a.focus = .Some(.Query)
+}
+
+priv const ZOOM_STOPS: [f32; 13] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 8.0, 12.0, 20.0]
+
+/// The next round zoom level above or below `zoom`.
+pub fn zoom_step(zoom: f32, up: bool) -> f32 {
+    if up {
+        for i in 0..13 { if ZOOM_STOPS[i] > zoom * 1.01 { return ZOOM_STOPS[i] } }
+        return ZOOM_MAX
+    }
+    for i in 0..13 { if ZOOM_STOPS[12 - i] < zoom * 0.99 { return ZOOM_STOPS[12 - i] } }
+    ZOOM_MIN
+}
+
+/// Fits the content in the area left by the inspector, title controls and dock.
+priv fn App.fit(mut a: App, ids: Set<u64>) {
+    let .Some(b) = a.ed.doc.extent(ids) else {
+        a.ed.cam = Camera {}
+        return
+    }
+    let aside: f32 = if shows_inspector(a) && !a.ed.prefs.zen_mode { PANEL_W + EDGE } else { 0.0 }
+    let top: f32 = if a.mac { 28.0 } else { 0.0 }
+    let room = a.w - aside
+    let fit = Camera.fit(b, room, a.h - top, 96.0)
+    if a.ed.prefs.minimap_visible {
+        let rect = fit.bounds_to_screen(b).inflate(16.0)
+        let reaches_map = if a.panel_left { rect.right() > room - EDGE - MINIMAP_W - 10.0 } else { rect.x < EDGE + MINIMAP_W + 10.0 }
+        if reaches_map && rect.bottom() + top > a.map_top() {
+            fit = Camera.fit(b, room, a.map_top() - top + 80.0, 96.0)
+        }
+    }
+    fit.y -= top / fit.zoom
+    if a.panel_left { fit.x -= aside / fit.zoom }
+    a.ed.cam = fit
+}
+
+/// Goes to 100% around `p`, and from there back to the whole drawing. A window over the board keeps it.
+priv fn App.smart_zoom(mut a: App, p: Pt) {
+    if !(a.overlay is .None) { return }
+    if (a.ed.cam.zoom - 1.0).abs() > 0.05 { a.ed.cam.zoom_to(1.0, p) } else { a.fit(Set.new()) }
+}
+
+/// Elements whose text contains the query, in paint order.
+pub fn App.matches(a: App) -> Vec<u64> {
+    let q = std.text.lower(a.query.trim())
+    if q.is_empty() { return [] }
+    [e.id for e in a.ed.doc.elements if std.text.lower(e.text).contains(q)]
+}
+
+priv fn App.move_pick(mut a: App, by: i64) {
+    let n = if a.overlay is .Find { a.matches().len() } else { search_commands(a.query).len() }
+    if n == 0 { return }
+    a.pick = if by < 0 { (a.pick + n - 1) % n } else { (a.pick + 1) % n }
+    if a.overlay is .Find { a.show_match() }
+}
+
+/// Centers the current match and selects it.
+priv fn App.show_match(mut a: App) {
+    let found = a.matches()
+    if a.pick >= found.len() { return }
+    let id = found[a.pick]
+    a.ed.select_only(id)
+    let .Some(i) = a.ed.doc.index_of(id) else { return }
+    let b = a.ed.doc.elements[i].outer_bounds()
+    let zoom = std.f32.clamp(a.ed.cam.zoom, 0.6, 2.0)
+    let fit = Camera.fit(b, a.w, a.h, 120.0)
+    let c = b.center()
+    let z = std.f32.min(zoom, std.f32.max(fit.zoom, ZOOM_MIN))
+    a.ed.cam = Camera { x: c.x - a.w / z / 2.0, y: c.y - a.h / z / 2.0, zoom: z }
+}

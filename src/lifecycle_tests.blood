@@ -1,0 +1,357 @@
+/// Tests for the promise that no drawing is lost: closing, New, Reset, Open, replacing files, the
+/// recovery copy and the settings of the user.
+namespace blood_draw
+
+/// The app with one rectangle that is not saved.
+priv fn unsaved() -> App {
+    let a = App { w: 1440.0, h: 900.0 }
+    a.ed.begin()
+    let _ = a.ed.doc.add(Element { kind: .Rectangle, x: 100.0, y: 100.0, w: 200.0, h: 100.0 })
+    a.ed.commit()
+    a
+}
+
+test "closing with typed text asks, and only an answer ends the app" {
+    let r = Rig.open(Options {})
+    r.key(letter('8').key, ui.Mods {})
+    r.press(pt(600.0, 400.0))
+    assert !r.app.dirty()
+    r.text("Do not lose me")
+    assert r.app.edit.is_some()
+    assert r.app.dirty()
+    r.key(letter('q').key, ui.Mods { cmd: true })
+    assert r.app.edit.is_none()
+    assert r.app.ed.doc.elements[0].text == "Do not lose me"
+    assert r.app.overlay is .Unsaved(.Exit)
+    assert !r.app.exit_approved
+    // Escape and Cancel keep the window.
+    r.key(.Escape, ui.Mods {})
+    assert r.app.overlay is .None && !r.app.exit_approved && r.app.after.is_none()
+    r.app.act(.Quit)
+    r.redraw()
+    r.click("modal/frame/card/buttons/cancel")
+    assert r.app.overlay is .None && !r.app.exit_approved
+    // Enter saves. Without a file that asks for a name, and a cancelled dialog cancels the exit.
+    r.app.act(.Quit)
+    r.redraw()
+    r.key(.Enter, ui.Mods {})
+    assert r.app.requests == [Request.Ask(.SaveAs)]
+    assert r.app.after == .Some(After.Exit)
+    r.app.answer(.SaveAs, .Cancelled)
+    assert r.app.after.is_none() && !r.app.exit_approved
+    r.app.act(.Quit)
+    r.redraw()
+    r.click("modal/frame/card/buttons/discard")
+    assert r.app.exit_approved
+}
+
+test "a drawing without changes closes at once" {
+    let a = App { w: 1440.0, h: 900.0 }
+    a.act(.Quit)
+    assert a.exit_approved
+    let demo = start(Options { demo: true })
+    demo.act(.Quit)
+    assert demo.exit_approved
+}
+
+test "the close button of the window is held back and turned into a question" {
+    let a = unsaved()
+    let x = Outside {}
+    // The Mac menu sends it with Cmd down, the red button without.
+    for mods in [0u32, 1, 8] { assert x.takes(mut a, ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods, a: 0, b: 0, t_ns: 0 }) }
+    assert x.closing && !a.exit_approved
+    x.closing = false
+    assert !x.takes(mut a, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: 0, b: 0, t_ns: 0 })
+    assert !x.takes(mut a, ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0, a: 0, b: 0, t_ns: 0 })
+    assert !x.closing && !x.focused
+    provide { std.sys.Host } { x.end(a) }
+}
+
+test "a save that fails keeps the window open and one that works closes it" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let a = unsaved()
+        a.current_path = .Some("$dir/no/such/plan.bdraw")
+        a.act(.Quit)
+        a.act(.SaveAndGo)
+        assert a.overlay is .None
+        a.overlay = .Unsaved(.Exit)
+        a.act(.SaveAndGo)
+        settle(mut a)
+        assert !a.exit_approved && a.after.is_none() && a.dirty()
+        assert a.toast.contains("was not saved")
+        a.current_path = .Some("$dir/plan.bdraw")
+        a.act(.Quit)
+        assert a.overlay is .Unsaved(.Exit)
+        a.act(.SaveAndGo)
+        assert !a.exit_approved
+        settle(mut a)
+        assert a.exit_approved
+        assert decode_board(std.sys.Fs.read("$dir/plan.bdraw")?)?.doc.elements == a.ed.doc.elements
+    }
+}
+
+test "New and Reset let go of the file, so the next save asks for a name" {
+    for action in [Action.New, Action.AskReset] {
+        let a = unsaved()
+        a.current_path = .Some("/tmp/plan.bdraw")
+        a.board_name = "plan.bdraw"
+        a.act(action)
+        assert a.overlay is .Unsaved(_)
+        assert a.ed.doc.elements.len() == 1
+        a.act(.GoWithoutSaving)
+        assert a.ed.doc.elements.is_empty()
+        assert a.current_path.is_none() && a.board_name.is_empty()
+        assert !a.dirty()
+        a.requests.clear()
+        a.act(.Save)
+        assert a.requests == [Request.Ask(.SaveAs)]
+    }
+}
+
+test "New after Save writes the old drawing first and leaves it alone afterwards" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${std.sys.Fs.resolve(t.path())?}/plan.bdraw"
+        let r = Rig.open(Options {})
+        r.app = unsaved()
+        r.app.current_path = .Some(path.clone())
+        r.redraw()
+        r.key(letter('n').key, ui.Mods { cmd: true })
+        assert r.app.overlay is .Unsaved(.New)
+        r.key(.Enter, ui.Mods {})
+        settle(mut r.app)
+        assert r.app.ed.doc.elements.is_empty() && r.app.current_path.is_none()
+        assert decode_board(std.sys.Fs.read(path)?)?.doc.elements.len() == 1
+    }
+}
+
+test "Open over unsaved work saves first when asked to" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${std.sys.Fs.resolve(t.path())?}/plan.bdraw"
+        let a = unsaved()
+        a.current_path = .Some(path.clone())
+        a.act(.OpenFile)
+        assert a.overlay is .Unsaved(.Open)
+        a.act(.SaveAndGo)
+        assert a.requests.len() == 1
+        settle(mut a)
+        assert std.sys.Fs.exists(path)?
+        assert a.overlay is .Files && a.picker.job is .Open
+    }
+}
+
+test "a file that the added ending meets is replaced only after a yes" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let old = std.bytes.of_str("the old file")
+        for ending in ["bdraw", "svg"] {
+            let path = "$dir/plan.$ending"
+            let job: FileJob = if ending == "svg" { .ExportSvg } else { .SaveAs }
+            std.sys.Fs.write(path, old)?
+            let r = Rig.open(Options {})
+            r.app = unsaved()
+            r.app.export.format = .Svg
+            // The system dialog saw `plan`, which did not exist.
+            r.app.answer(job, .Paths(["$dir/plan"]))
+            settle(mut r.app)
+            assert r.app.overlay is .Replace
+            assert std.sys.Fs.read(path)? == old
+            r.redraw()
+            r.key(.Enter, ui.Mods {})
+            settle(mut r.app)
+            assert r.app.overlay is .None && r.app.pending.is_none()
+            assert std.sys.Fs.read(path)? == old
+            r.app.answer(job, .Paths(["$dir/plan"]))
+            settle(mut r.app)
+            r.redraw()
+            r.click("modal/frame/card/buttons/replace")
+            settle(mut r.app)
+            assert std.sys.Fs.read(path)?.len() > 100
+        }
+        // A new name needs no question.
+        let a = unsaved()
+        a.answer(.SaveAs, .Paths(["$dir/fresh"]))
+        settle(mut a)
+        assert a.overlay is .None && a.current_path == .Some("$dir/fresh.bdraw")
+    }
+}
+
+test "a cut off drawing is called damaged and another file is not" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let whole = encode_board(demo_doc(), Prefs {}, Camera {}, AssetStore {})
+        std.sys.Fs.write("$dir/cut.bdraw", std.bytes.of_str(whole[0..whole.len() / 2]))?
+        std.sys.Fs.write("$dir/list.json", std.bytes.of_str("{\"name\": \"someone else's\"}"))?
+        std.sys.Fs.write("$dir/words.txt", std.bytes.of_str("hello"))?
+        let a = unsaved()
+        a.open_board("$dir/cut.bdraw")
+        assert a.toast == "File is damaged. cut.bdraw cannot be opened"
+        for name in ["list.json", "words.txt"] {
+            a.open_board("$dir/$name")
+            assert a.toast == "$name is not a Blood Draw or Excalidraw file"
+        }
+        assert a.ed.doc.elements.len() == 1
+    }
+}
+
+const SECOND: u64 = 1_000_000_000
+
+/// What the drawing at `path` holds, or nothing when it cannot be read.
+priv fn elements_in(path: str) -> Vec<Element> needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read(path)).ok() ?? []
+    match try decode_board(raw) { .Ok(b) => b.doc.elements.clone(), .Err(_) => [] }
+}
+
+test "a crash leaves a copy that the next start offers" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let file = "$dir/recovery.bdraw"
+        let a = unsaved()
+        a.board_name = "plan.bdraw"
+        let k = claim_recovery(dir, true)
+        assert k.left_behind().is_none()
+        k.tick(a, 10 * SECOND)
+        k.tick(a, 11 * SECOND)
+        // It waits for a pause in the work.
+        assert !is_file(file)
+        k.tick(a, 14 * SECOND)
+        assert elements_in(file) == a.ed.doc.elements
+        // A second window does not touch the copy of the first one.
+        let other = claim_recovery(dir, true)
+        assert other.left_behind().is_none()
+        other.close(App { exit_approved: true })
+        assert is_file(file)
+        // The program ends without a word.
+        k.close(a)
+        assert is_file(file)
+
+        let next = claim_recovery(dir, true)
+        let r = Rig.open(Options {})
+        r.app.offer_recovered(next.left_behind())
+        assert r.app.overlay is .Restore
+        next.tick(r.app, 20 * SECOND)
+        assert is_file(file)
+        r.redraw()
+        r.click("modal/frame/card/buttons/restore")
+        assert r.app.overlay is .None
+        assert r.app.ed.doc.elements == a.ed.doc.elements
+        assert r.app.dirty() && r.app.current_path.is_none()
+        assert r.app.shown_name() == "plan.bdraw"
+        // A save makes the copy needless.
+        r.app.mark_saved()
+        next.tick(r.app, 21 * SECOND)
+        assert !is_file(file)
+        next.close(r.app)
+    }
+}
+
+test "Discard and a clean exit remove the recovery copy, and an open question keeps it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let file = "$dir/recovery.bdraw"
+        std.sys.Fs.write(file, std.bytes.of_str(encode_board(demo_doc(), Prefs {}, Camera {}, AssetStore {})))?
+        // Closed without an answer: the copy is offered again next time.
+        let a = App { w: 1440.0, h: 900.0 }
+        let k = claim_recovery(dir, true)
+        a.offer_recovered(k.left_behind())
+        a.act(.Quit)
+        assert a.exit_approved
+        k.close(a)
+        assert is_file(file)
+        let r = Rig.open(Options {})
+        let next = claim_recovery(dir, true)
+        r.app.offer_recovered(next.left_behind())
+        r.redraw()
+        r.click("modal/frame/card/buttons/discard")
+        assert r.app.recovered.is_none() && r.app.ed.doc.elements.is_empty()
+        next.tick(r.app, 5 * SECOND)
+        assert !is_file(file)
+        // Unsaved work that is given up on purpose does not come back.
+        r.app.ed.doc = demo_doc()
+        r.app.ed.begin()
+        r.app.ed.commit()
+        r.app.saved_rev = std.u64.MAX
+        next.tick(r.app, 6 * SECOND)
+        next.tick(r.app, 10 * SECOND)
+        assert is_file(file)
+        r.app.act(.Quit)
+        r.app.act(.GoWithoutSaving)
+        next.close(r.app)
+        assert !is_file(file)
+    }
+}
+
+test "a damaged recovery copy is put aside and not offered" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.write("$dir/recovery.bdraw", std.bytes.of_str("{\"type\":\"blood-draw\",\"elem"))?
+        let k = claim_recovery(dir, true)
+        assert k.left_behind().is_none()
+        assert is_file("$dir/recovery.bdraw.damaged")
+        assert !is_file("$dir/recovery.bdraw")
+        k.close(App {})
+    }
+}
+
+test "a file never changes the theme, Zen mode or the overview of the user" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        // Files of the first version held these settings.
+        let old = encode_board(demo_doc(), Prefs { grid_visible: false }, Camera {}, AssetStore {}).replace("\"grid_visible\":false", "\"grid_visible\":false,\"theme\":\"Dark\",\"zen_mode\":true,\"minimap_visible\":true")
+        assert old.contains("zen_mode")
+        std.sys.Fs.write("$dir/old.bdraw", std.bytes.of_str(old))?
+        std.sys.Fs.write("$dir/dark.excalidraw", std.bytes.of_str("{\"type\":\"excalidraw\",\"elements\":[{\"id\":\"a\",\"type\":\"rectangle\",\"width\":9,\"height\":9}],\"appState\":{\"theme\":\"dark\",\"zenModeEnabled\":true}}"))?
+        for name in ["old.bdraw", "dark.excalidraw"] {
+            let a = App { w: 1440.0, h: 900.0 }
+            a.open_board("$dir/$name")
+            assert !a.failed && !a.ed.doc.elements.is_empty()
+            assert a.ed.prefs.theme is .Light && !a.ed.prefs.zen_mode && !a.ed.prefs.minimap_visible
+            // What belongs to the drawing still comes from it.
+            if name == "old.bdraw" { assert !a.ed.prefs.grid_visible }
+        }
+    }
+}
+
+test "the settings of the user survive a restart and a damaged file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${std.sys.Fs.resolve(t.path())?}/deep/config"
+        let a = App {}
+        a.ed.prefs.theme = .Dark
+        a.ed.prefs.zen_mode = true
+        a.folder = "/home/me/Plans"
+        a.image_folder = "/home/me/Photos"
+        a.recent_colors = [0x123456]
+        let x = Outside { config: .Some(dir.clone()), saved_prefs: UserPrefs {} }
+        a.plans = 7
+        x.save_prefs(a)
+        x.end(a)
+        let b = App {}
+        b.use_settings(read_prefs(dir), Options {})
+        assert b.user_prefs() == a.user_prefs()
+        assert b.toast.starts_with("Zen mode on")
+        assert b.start_folder(.InsertImage) == "/home/me/Photos" && b.start_folder(.Open) == "/home/me/Plans"
+        std.sys.Fs.write("$dir/prefs.json", std.bytes.of_str("{\"theme\":"))?
+        assert read_prefs(dir) == UserPrefs {}
+        assert !encode_board(Doc {}, a.ed.prefs, Camera {}, AssetStore {}).contains("theme")
+    }
+}

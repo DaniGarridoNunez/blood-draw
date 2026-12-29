@@ -1,0 +1,309 @@
+/// The whiteboard document: elements, their look, the camera and the pure operations on them.
+/// Nothing here knows about windows, views or pixels.
+namespace blood_draw
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ElementKind { Rectangle, Diamond, Ellipse, Arrow, Line, Freedraw, Text, StickyNote, Image, Frame }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FillStyle { Solid, Hachure, CrossHatch }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StrokeWidth { Thin, Medium, Bold }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StrokeDash { Solid, Dashed, Dotted }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Roughness { Architect, Artist, Cartoonist }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Edges { Sharp, Round }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Head { None, Arrow, Triangle, Dot, Bar }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FontFamily { Hand, Normal, Code }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TextAlign { Left, Center, Right }
+
+/// Where text stands between the top and the bottom of its shape.
+@derive(Copy, Eq, Show, std.Json)
+pub enum VerticalAlign { Top, Middle, Bottom }
+
+pub const FONT_S: f32 = 16.0
+pub const FONT_M: f32 = 20.0
+pub const FONT_L: f32 = 28.0
+pub const FONT_XL: f32 = 36.0
+
+pub fn StrokeWidth.px(w: StrokeWidth) -> f32 {
+    match w { .Thin => 1.5, .Medium => 2.5, .Bold => 4.5 }
+}
+
+pub fn Roughness.amount(r: Roughness) -> f32 {
+    match r { .Architect => 0.0, .Artist => 1.0, .Cartoonist => 2.0 }
+}
+
+/// Lines and arrows: elements edited by their points instead of a resize box.
+pub fn ElementKind.is_linear(k: ElementKind) -> bool { k is .Arrow | .Line }
+
+pub fn ElementKind.has_points(k: ElementKind) -> bool { k is .Arrow | .Line | .Freedraw }
+
+/// Closed outlines that take a fill and a centered label.
+pub fn ElementKind.is_shape(k: ElementKind) -> bool { k is .Rectangle | .Diamond | .Ellipse }
+
+/// Lines and arrows take a label in the middle of their path.
+pub fn ElementKind.has_text(k: ElementKind) -> bool { k.is_shape() || k is .Text | .StickyNote | .Frame | .Arrow | .Line }
+
+/// What an arrow end can attach to.
+pub fn ElementKind.is_bindable(k: ElementKind) -> bool { k.is_shape() || k is .Text | .StickyNote | .Image | .Frame }
+
+/// Text is drawn upright by the glyph renderer, so elements that are only text do not rotate.
+pub fn ElementKind.can_rotate(k: ElementKind) -> bool { !(k is .Text | .Frame) }
+
+/// How an element is drawn. New elements copy the editor's current look.
+/// Colors are `0xRRGGBB` as seen on the light theme; `Ink.themed` adapts them to the dark one.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Look {
+    pub stroke_color: u32 = 0x1E1E1E
+    /// `.None` is transparent.
+    pub fill_color: Option<u32> = .None
+    pub fill_style: FillStyle = .Hachure
+    pub stroke_width: StrokeWidth = .Medium
+    pub stroke_style: StrokeDash = .Solid
+    pub roughness: Roughness = .Artist
+    pub edges: Edges = .Round
+    pub opacity: f32 = 1.0
+    pub start_head: Head = .None
+    pub end_head: Head = .Arrow
+    pub font_family: FontFamily = .Hand
+    pub font_size: f32 = FONT_M
+    pub text_align: TextAlign = .Left
+}
+
+/// The part of an image that is shown, as fractions of the whole picture.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Crop { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 1.0, pub h: f32 = 1.0 }
+
+/// One drawn thing. `x, y, w, h` is its box before rotation, and `angle` turns it clockwise
+/// around the center of that box, in radians.
+@derive(Eq, Show, std.Json)
+pub struct Element {
+    pub id: u64 = 0
+    pub kind: ElementKind
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub angle: f32 = 0.0
+    /// Seeds the sketch wobble, so an element never jitters between frames.
+    pub seed: u64 = 1
+    pub look: Look = Look {}
+    /// Relative to `x, y`. Used by arrows, lines and freehand strokes.
+    pub points: Vec<Pt> = []
+    pub start_binding: Option<u64> = .None
+    pub end_binding: Option<u64> = .None
+    /// Own text of a text element, note or frame title, or the centered label of a shape.
+    pub text: str = ""
+    /// Color of the text when it is not the stroke color, as in an imported shape without an outline.
+    pub text_color: Option<u32> = .None
+    pub vertical_align: VerticalAlign = .Middle
+    /// Text elements only: the width where lines wrap. Zero lets the box follow the text.
+    pub wrap_width: f32 = 0.0
+    pub image_asset_id: Option<u64> = .None
+    /// Draws the outline of an image with the stroke color and width of its look.
+    pub image_border: bool = false
+    /// Images only: mirrored left to right, and top to bottom.
+    pub flip_h: bool = false
+    pub flip_v: bool = false
+    /// Images only: the shown part. None shows all of it.
+    pub crop: Option<Crop> = .None
+    pub group_id: Option<u64> = .None
+    pub locked: bool = false
+    /// Marked by the eraser and removed when the eraser lifts.
+    pub erasing: bool = false
+}
+
+pub fn Element.bounds(e: Element) -> Bounds { Bounds { x: e.x, y: e.y, w: e.w, h: e.h } }
+
+/// Corner radius of an image in world units.
+pub fn Element.image_radius(e: Element) -> f32 { if e.look.edges is .Round { corner_radius(e.w, e.h) } else { 0.0 } }
+
+pub fn Element.center(e: Element) -> Pt { e.bounds().center() }
+
+pub fn Element.set_bounds(mut e: Element, b: Bounds) {
+    e.x = b.x
+    e.y = b.y
+    e.w = b.w
+    e.h = b.h
+}
+
+/// The world positions of the element's points, before rotation.
+pub fn Element.world_points(e: Element) -> Vec<Pt> {
+    [Pt { x: e.x + p.x, y: e.y + p.y } for p in e.points]
+}
+
+/// Replaces the points from world positions and refits the box around them.
+pub fn Element.set_world_points(mut e: Element, pts: [Pt]) {
+    let b = Bounds.around(pts)
+    e.set_bounds(b)
+    e.points = [Pt { x: p.x - b.x, y: p.y - b.y } for p in pts]
+}
+
+pub fn Element.is_filled(e: Element) -> bool {
+    e.kind is .StickyNote | .Image || (e.takes_fill() && e.look.fill_color.is_some())
+}
+
+/// Shapes take a fill, and so does a line that ends where it starts.
+pub fn Element.takes_fill(e: Element) -> bool { e.kind.is_shape() || (e.kind is .Line && e.is_loop()) }
+
+/// World units between the ends of a line that still counts as closed.
+priv const LOOP_GAP: f32 = 8.0
+
+pub fn Element.is_loop(e: Element) -> bool { e.points.len() >= 4 && e.points[0].dist(e.points[e.points.len() - 1]) <= LOOP_GAP }
+
+/// The document color of the element's text.
+pub fn Element.text_rgb(e: Element) -> u32 { e.text_color ?? e.look.stroke_color }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Camera {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub zoom: f32 = 1.0
+}
+
+pub const ZOOM_MIN: f32 = 0.1
+pub const ZOOM_MAX: f32 = 20.0
+
+pub fn Camera.to_world(c: Camera, p: Pt) -> Pt { Pt { x: p.x / c.zoom + c.x, y: p.y / c.zoom + c.y } }
+
+pub fn Camera.to_screen(c: Camera, p: Pt) -> Pt { Pt { x: (p.x - c.x) * c.zoom, y: (p.y - c.y) * c.zoom } }
+
+pub fn Camera.bounds_to_screen(c: Camera, b: Bounds) -> Bounds {
+    let p = c.to_screen(Pt { x: b.x, y: b.y })
+    Bounds { x: p.x, y: p.y, w: b.w * c.zoom, h: b.h * c.zoom }
+}
+
+/// The part of the world a `w` by `h` viewport shows.
+pub fn Camera.view(c: Camera, w: f32, h: f32) -> Bounds {
+    Bounds { x: c.x, y: c.y, w: w / c.zoom, h: h / c.zoom }
+}
+
+pub fn Camera.pan(mut c: Camera, dx: f32, dy: f32) {
+    c.x += dx / c.zoom
+    c.y += dy / c.zoom
+}
+
+/// Sets the zoom and keeps the world point under the screen point `at` where it is.
+pub fn Camera.zoom_to(mut c: Camera, zoom: f32, at: Pt) {
+    let fixed = c.to_world(at)
+    c.zoom = std.num.clamp(zoom, ZOOM_MIN, ZOOM_MAX)
+    c.x = fixed.x - at.x / c.zoom
+    c.y = fixed.y - at.y / c.zoom
+}
+
+/// Centers `b` in the viewport with `margin` screen points around it, never closer than 100%.
+pub fn Camera.fit(b: Bounds, w: f32, h: f32, margin: f32) -> Camera {
+    if b.w <= 0.0 && b.h <= 0.0 && b.x == 0.0 && b.y == 0.0 { return Camera {} }
+    let room_w = std.num.max(w - 2.0 * margin, 50.0)
+    let room_h = std.num.max(h - 2.0 * margin, 50.0)
+    let scale = std.num.min(room_w / std.num.max(b.w, 1.0), room_h / std.num.max(b.h, 1.0))
+    let zoom = std.num.clamp(std.num.min(scale, 1.0), ZOOM_MIN, ZOOM_MAX)
+    let c = b.center()
+    Camera { x: c.x - w / zoom / 2.0, y: c.y - h / zoom / 2.0, zoom }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ZMove { Back, Backward, Forward, Front }
+
+/// Elements in paint order: the last one is on top.
+@derive(Eq, Show)
+pub struct Doc {
+    pub elements: Vec<Element> = []
+    pub next_id: u64 = 1
+    pub next_group: u64 = 1
+}
+
+pub fn Doc.index_of(d: Doc, id: u64) -> Option<u64> {
+    for i in 0..d.elements.len() {
+        if d.elements[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// A copy of the document in which `e` stands for the element with its id.
+pub fn Doc.with(d: Doc, e: Element) -> Doc { Doc { elements: [if x.id == e.id { e.clone() } else { x.clone() } for x in d.elements], next_id: d.next_id, next_group: d.next_group } }
+
+pub fn Doc.has(d: Doc, id: u64) -> bool { d.index_of(id).is_some() }
+
+/// Puts `e` on top under a fresh id and returns that id.
+pub fn Doc.add(mut d: Doc, move e: Element) -> u64 {
+    let id = d.next_id
+    d.next_id += 1
+    e.id = id
+    if e.seed <= 1 { e.seed = std.hash.mix64(id) }
+    d.elements.push(e)
+    id
+}
+
+/// Removes every element in `ids` and drops the bindings that pointed at them.
+pub fn Doc.remove_all(mut d: Doc, ids: Set<u64>) {
+    d.elements = [e.clone() for e in d.elements if !ids.contains(e.id)]
+    for e in mut d.elements {
+        if e.start_binding is .Some(id) && ids.contains(id) { e.start_binding = .None }
+        if e.end_binding is .Some(id) && ids.contains(id) { e.end_binding = .None }
+    }
+}
+
+/// Moves the elements in `ids` through the paint order and keeps their order among themselves.
+pub fn Doc.reorder(mut d: Doc, ids: Set<u64>, to: ZMove) {
+    let n = d.elements.len()
+    if n < 2 || ids.is_empty() { return }
+    match to {
+        .Back | .Front => {
+            let picked: Vec<Element> = [e.clone() for e in d.elements if ids.contains(e.id)]
+            let rest: Vec<Element> = [e.clone() for e in d.elements if !ids.contains(e.id)]
+            let (low, high) = if to is .Back { (move picked, move rest) } else { (move rest, move picked) }
+            for e in move high { low.push(e) }
+            d.elements = low
+        }
+        .Forward => {
+            for back in 1..n {
+                let i = n - 1 - back
+                if ids.contains(d.elements[i].id) && !ids.contains(d.elements[i + 1].id) { d.elements.swap(i, i + 1) }
+            }
+        }
+        .Backward => {
+            for i in 1..n {
+                if ids.contains(d.elements[i].id) && !ids.contains(d.elements[i - 1].id) { d.elements.swap(i, i - 1) }
+            }
+        }
+    }
+}
+
+/// `ids` plus every element that shares a group with one of them.
+pub fn Doc.with_groups(d: Doc, ids: Set<u64>) -> Set<u64> {
+    let groups: Set<u64> = Set.new()
+    for e in d.elements {
+        if e.group_id is .Some(g) && ids.contains(e.id) { let _ = groups.insert(g) }
+    }
+    let out = ids.clone()
+    if groups.is_empty() { return out }
+    for e in d.elements {
+        if e.group_id is .Some(g) && groups.contains(g) { let _ = out.insert(e.id) }
+    }
+    out
+}
+
+/// The box around every visible element in `ids`, or around all of them when `ids` is empty.
+pub fn Doc.extent(d: Doc, ids: Set<u64>) -> Option<Bounds> {
+    let out: Option<Bounds> = .None
+    for e in d.elements {
+        if !ids.is_empty() && !ids.contains(e.id) { continue }
+        let b = e.outer_bounds()
+        out = .Some(match out { .Some(o) => o.union(b), .None => b })
+    }
+    out
+}

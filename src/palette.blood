@@ -1,0 +1,73 @@
+/// Colors of the board and the curated choices the inspector offers.
+namespace blood_draw
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Theme { Light, Dark }
+
+/// An sRGB color with straight alpha.
+@derive(Copy, Eq, Show)
+pub struct Ink { pub r: u8, pub g: u8, pub b: u8, pub a: f32 = 1.0 }
+
+pub fn Ink.rgb(rgb: u32) -> Ink {
+    Ink { r: ((rgb >> 16) & 0xFF).to_u8(), g: ((rgb >> 8) & 0xFF).to_u8(), b: (rgb & 0xFF).to_u8() }
+}
+
+pub fn Ink.fade(i: Ink, a: f32) -> Ink { Ink { a: i.a * a, ..i } }
+
+/// A document color as the theme shows it. The dark theme inverts lightness and keeps the hue,
+/// so black ink turns near white and pastel fills turn deep.
+pub fn Ink.themed(rgb: u32, theme: Theme) -> Ink {
+    let ink = Ink.rgb(rgb)
+    if theme is .Light { return ink }
+    let r = 0.93 - 0.86 * ink.r.to_f32() / 255.0
+    let g = 0.93 - 0.86 * ink.g.to_f32() / 255.0
+    let b = 0.93 - 0.86 * ink.b.to_f32() / 255.0
+    Ink {
+        r: channel(-0.574 * r + 1.430 * g + 0.144 * b)
+        g: channel(0.426 * r + 0.430 * g + 0.144 * b)
+        b: channel(0.426 * r + 1.430 * g - 0.856 * b)
+    }
+}
+
+priv fn channel(v: f32) -> u8 { std.f32.round(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u8() }
+
+pub const STROKE_SWATCHES: [u32; 6] = [0x1E1E1E, 0xE03131, 0x237A35, 0x1971C2, 0xA85200, 0x9C36B5]
+pub const FILL_SWATCHES: [u32; 6] = [0xFFC9C9, 0xB2F2BB, 0xA5D8FF, 0xFFEC99, 0xEEBEFA, 0xE9ECEF]
+pub const STICKY_FILL: u32 = 0xFFEC99
+
+/// Notes keep their own dark colors, because an inverted pastel turns to mud: deep, warm cards
+/// that light text stays readable on. In the order of `FILL_SWATCHES`.
+priv const NOTE_DARK: [u32; 6] = [0x6B3A3D, 0x2C5A38, 0x244C6E, 0x6A5316, 0x5A3A68, 0x3D4048]
+
+/// The card color of a note filled with `rgb`.
+pub fn Ink.note(rgb: u32, theme: Theme) -> Ink {
+    if theme is .Dark { for i in 0..6 { if FILL_SWATCHES[i] == rgb { return Ink.rgb(NOTE_DARK[i]) } } }
+    Ink.themed(rgb, theme)
+}
+
+/// The outline of a frame, and its title, which needs more contrast to be read.
+pub fn frame_line(theme: Theme) -> Ink { Ink.rgb(if theme is .Dark { 0x74747F } else { 0x9A9AA5 }) }
+
+pub fn frame_title_ink(theme: Theme) -> Ink { Ink.rgb(if theme is .Dark { 0xD0D0DC } else { 0x6A6A76 }) }
+
+/// Canvas backgrounds, light presets first by theme. They are shown as they are, not adapted.
+pub const BACKGROUNDS_LIGHT: [u32; 5] = [0xFFFFFF, 0xF8F9FA, 0xF5FAFF, 0xFFFCE8, 0xFDF8F6]
+pub const BACKGROUNDS_DARK: [u32; 5] = [0x191A1C, 0x161718, 0x13171C, 0x181605, 0x1B1615]
+
+/// The chosen preset for each theme.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CanvasBg { pub light: u64 = 0, pub dark: u64 = 0 }
+
+pub fn background(theme: Theme, ix: u64) -> u32 {
+    let i = std.num.min(ix, 4)
+    if theme is .Dark { BACKGROUNDS_DARK[i] } else { BACKGROUNDS_LIGHT[i] }
+}
+
+pub fn CanvasBg.index(b: CanvasBg, theme: Theme) -> u64 { if theme is .Dark { b.dark } else { b.light } }
+
+pub fn CanvasBg.ink(b: CanvasBg, theme: Theme) -> Ink { Ink.rgb(background(theme, b.index(theme))) }
+
+pub const ACCENT_LIGHT: u32 = 0xD6372B
+pub const ACCENT_DARK: u32 = 0xFF8978
+
+pub fn accent(theme: Theme) -> Ink { Ink.rgb(if theme is .Dark { ACCENT_DARK } else { ACCENT_LIGHT }) }

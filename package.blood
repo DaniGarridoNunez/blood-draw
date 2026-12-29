@@ -1,0 +1,26 @@
+Package {
+    name: "blood_draw"
+    version: "1.1.0"
+    toolchain: "0.0.26"
+    entry: "blood_draw.main"
+    ffi: Ffi {
+        symbols: ["blood_draw_mac_*"]
+        macos: Link {
+            c_sources: ["native/mac_bridge.m"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["AppKit", "Foundation"]
+        }
+        linux: Link {
+            c_sources: ["native/mac_stub.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

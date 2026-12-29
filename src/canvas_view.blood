@@ -1,0 +1,201 @@
+/// Draws the planned layers into the window and turns raw input on the board into messages.
+namespace blood_draw
+
+/// The font faces the window managed to load. System faces stand in for missing files.
+@derive(Copy, Eq, Show)
+pub struct Faces {
+    pub hand: u8 = ui.FACE_REGULAR
+    pub normal: u8 = ui.FACE_REGULAR
+    pub medium: u8 = ui.FACE_MEDIUM
+    pub semibold: u8 = ui.FACE_SEMIBOLD
+    pub code: u8 = ui.FACE_MONO
+}
+
+pub fn Faces.of(f: Faces, family: FontFamily) -> u8 {
+    match family { .Hand => f.hand, .Normal => f.normal, .Code => f.code }
+}
+
+pub fn Ink.color(i: Ink) -> ui.Color { ui.Color.srgb(i.r, i.g, i.b, i.a) }
+
+priv fn canvas_pt(p: Pt) -> ui.canvas.Pt { ui.canvas.Pt { x: p.x, y: p.y } }
+
+priv fn paint_stroke(mut c: ui.canvas.Ctx, s: Stroke) {
+    let caps = (if s.round { ui.CAP_ROUND } else { 0u32 }) | (if s.dash_period > 0.0 { ui.CAP_DASH } else { 0u32 })
+    let st = ui.canvas.StrokeStyle { width: s.width, ink: s.ink.color(), caps, dash_period: s.dash_period, dash_duty: s.dash_duty }
+    if s.seg.curved {
+        c.quad_bezier(canvas_pt(s.seg.a), canvas_pt(s.seg.c), canvas_pt(s.seg.b), st)
+    } else {
+        c.line(canvas_pt(s.seg.a), canvas_pt(s.seg.b), st)
+    }
+}
+
+/// Paints one batch. Batches stay below the canvas limits, so nothing is dropped.
+pub fn paint_batch(mut c: ui.canvas.Ctx, b: VectorBatch) {
+    for t in b.tris {
+        let sharp = (if t.joined_ab { ui.engine.TRI_SHARP_AB } else { 0u32 }) | (if t.joined_bc { ui.engine.TRI_SHARP_BC } else { 0u32 }) | (if t.joined_ca { ui.engine.TRI_SHARP_CA } else { 0u32 })
+        c.tri_solid(canvas_pt(t.a), canvas_pt(t.b), canvas_pt(t.c), t.ink.color(), sharp)
+    }
+    for s in b.strokes { paint_stroke(mut c, s) }
+}
+
+priv fn draw_batch(mut v: ui.View<Msg>, name: str, ix: u64, size: ui.Size, b: VectorBatch) {
+    v.stack_at(name, ix, ui.Box.fill()) { v => v.canvas_static("ink", size) { mut c => paint_batch(mut c, b) } }
+}
+
+/// Opens a `w` by `h` box at a signed position inside a clipped stack. A box can only be pushed
+/// left or up by aligning a wider one to the end of a narrower one.
+@inline
+priv fn placed(mut v: ui.View<Msg>, ix: u64, at: Bounds, body: |mut ui.View<Msg>| -> ()) {
+    if at.right() <= 0.0 || at.bottom() <= 0.0 { return }
+    v.col_at("x", ix, ui.Box.fixed(at.right(), at.bottom()).with_align(.End)) { v =>
+        v.row("y", ui.Box.fixed(at.w, at.bottom()).with_align(.End)) { v => body(mut v) }
+    }
+}
+
+priv fn draw_text_runs(a: App, mut v: ui.View<Msg>, ix: u64, layer: TextRunLayer) {
+    v.stack_at("text", ix, ui.Box.fill()) { v =>
+        for r in layer.runs {
+            // The host clips a run to its box, so leave room for the last glyph and for descenders.
+            let slack = r.size * 0.25
+            let at = ui.Rect.new(r.at.x, r.at.y - slack, r.at.w + r.size, r.at.h + 2.0 * slack)
+            let _ = v.paint_text(r.text, ui.PaintText { at, color: r.ink.color(), font: ui.Font.sized(r.size, a.faces.of(r.family)) })
+        }
+    }
+}
+
+priv fn draw_notes(mut v: ui.View<Msg>, ix: u64, layer: StickyNoteLayer) {
+    v.stack_at("notes", ix, ui.Box.fill()) { v =>
+        for i in 0..layer.notes.len() {
+            let n = layer.notes[i]
+            let style = v.style(ui.Style {
+                bg: .Some(n.ink.color())
+                radius: 3.0 * n.zoom
+                shadow_blur: std.f32.min(14.0 * n.zoom, 60.0)
+                shadow_dy: 4.0 * n.zoom
+                shadow_alpha: 0.18 * n.ink.a
+            })
+            placed(mut v, i, n.at) { v => v.rect("note", ui.Box { style, ..ui.Box.fixed(n.at.w, n.at.h) }) }
+        }
+    }
+}
+
+priv fn draw_images(a: App, mut v: ui.View<Msg>, ix: u64, layer: ImageLayer) {
+    let dark = a.ed.prefs.theme is .Dark
+    v.stack_at("images", ix, ui.Box.fill()) { v =>
+        for i in 0..layer.images.len() {
+            let m = layer.images[i]
+            let id = match m.key { .Some(k) => a.textures.find(k), .None => ui.ImageId.none() }
+            let style = v.style(ui.Style {
+                radius: if id.is_none() { m.radius } else { 0.0 }
+                opacity: m.alpha
+                bg: if id.is_none() { .Some(Ink.rgb(if dark { 0x2A2A31 } else { 0xEDEDF2 }).color()) } else { .None }
+            })
+            placed(mut v, i, m.at) { v =>
+                if id.is_none() { v.rect("missing", ui.Box { style, ..ui.Box.fixed(m.at.w, m.at.h) }) } else {
+                    v.image_styled("image", ui.Size { w: m.at.w, h: m.at.h }, id, style)
+                }
+            }
+        }
+    }
+}
+
+/// What `load_textures` did: whether a visible image looks different now, and whether every image
+/// the scene shows has its bitmap.
+@derive(Copy, Eq, Show)
+pub struct Loaded { pub changed: bool = false, pub complete: bool = true }
+
+/// Gives the window the bitmaps the planned scene shows and takes back the ones it needs least.
+/// A scene that shows the same images as before costs nothing. When it shows more than the window
+/// can hold, the first ones keep their place and the rest stay empty boxes.
+pub fn load_textures(mut a: App, mut sh: ui.Window) -> Loaded needs { ui.WindowHost } {
+    let same = Loaded { complete: !a.textures.short }
+    if a.textures.plan == a.plans && a.textures.store_rev == a.assets.rev { return same }
+    a.textures.plan = a.plans
+    let (wanted, shown) = first_variants(a.scene.images())
+    if wanted == a.textures.wanted && a.textures.store_rev == a.assets.rev { return same }
+    a.textures.store_rev = a.assets.rev
+    a.textures.runs += 1
+    for id in a.textures.forget_missing(a.assets) { sh.release_image(id) }
+    let out = Loaded { complete: shown <= wanted.len() }
+    for key in a.textures.begin_frame(wanted) {
+        // Asks for room first, so an image that has none is not decoded.
+        let .Some(gone) = a.textures.make_room(a.assets.cost(key)) else {
+            out.complete = false
+            continue
+        }
+        for id in gone { sh.release_image(id) }
+        let made = a.assets.render(key)
+        let bytes: u64 = match made { .Some(m) => m.pixels.len(), .None => 0 }
+        let id = match made { .Some(m) => sh.upload_image(m.pixels, m.w.to_u64(), m.h.to_u64()), .None => ui.ImageId.none() }
+        a.textures.put(key, id, if id.is_none() { 0 } else { bytes })
+        a.textures.uploads += 1
+        out.changed = true
+    }
+    a.textures.wanted = wanted
+    a.textures.short = !out.complete
+    if !out.complete && !a.crowded {
+        a.crowded = true
+        a.say("This view shows $shown images and can draw $MAX_TEXTURES at once. Zoom in to see the rest")
+    }
+    out
+}
+
+/// The drawing itself, without grid, marks or panels.
+priv fn draw_scene(a: App, mut v: ui.View<Msg>, size: ui.Size) {
+    for i in 0..a.scene.layers.len() {
+        match a.scene.layers[i] {
+            .Vector(b) => draw_batch(mut v, "ink", i, size, b)
+            .Text(t) => draw_text_runs(a, mut v, i, t)
+            .Sticky(s) => draw_notes(mut v, i, s)
+            .Image(m) => draw_images(a, mut v, i, m)
+        }
+    }
+}
+
+/// Only the drawing on the color `App.paper`, for an export.
+pub fn draw_sheet(a: App, mut v: ui.View<Msg>) {
+    v.stack("sheet", ui.Box { style: v.style(ui.Style { bg: .Some(a.paper.color()), clip_children: true }), ..ui.Box.fill() }) { v =>
+        draw_scene(a, mut v, ui.Size { w: a.w, h: a.h })
+    }
+}
+
+/// The board: grid, scene and marks, clipped to the window.
+pub fn draw_board(a: App, mut v: ui.View<Msg>) {
+    let bg = a.ed.prefs.bg.ink(a.ed.prefs.theme)
+    let size = ui.Size { w: a.w, h: a.h }
+    v.stack("board", ui.Box { style: v.style(ui.Style { bg: .Some(bg.color()), clip_children: true }), ..ui.Box.fill() }) { v =>
+        if !a.grid.strokes.is_empty() { draw_batch(mut v, "grid", 0, size, a.grid) }
+        for i in 0..a.glow.len() { draw_batch(mut v, "glow", i, size, a.glow[i]) }
+        draw_scene(a, mut v, size)
+        for i in 0..a.marks.len() { draw_batch(mut v, "marks", i, size, a.marks[i]) }
+    }
+    let editing = a.edit.is_some()
+    let panel = a.scrolling_panel()
+    v.on_input { move e =>
+        // The wheel over a panel that scrolls belongs to the panel.
+        if e.kind is .Wheel { .. } && panel is .Some(p) && p.contains(pt(e.x, e.y)) { return .Pass }
+        board_input(move e, editing)
+    }
+}
+
+pub fn board_id() -> ui.Id { ui.key("root").child("board") }
+
+/// Keys reach the board only while it has the focus. It keeps them while a text is being edited
+/// and passes them on to the shortcuts otherwise.
+priv fn board_input(move e: ui.InputEvent, editing: bool) -> ui.Reply<Msg> {
+    let (x, y, mods) = (e.x, e.y, e.mods)
+    match e.kind {
+        .Down { button, clicks } => .Send(.Down { x, y, button, clicks, mods })
+        .Move => .Send(.Move { x, y, mods })
+        .Up { .. } => .Send(.Up { x, y, mods })
+        .Cancel => .Send(.Cancel)
+        .Leave => .Send(.Leave)
+        .Wheel { dx, dy, .. } => .Send(.Wheel { x, y, dx, dy, mods })
+        .Text { text } if editing => .Send(.Type(text))
+        .Composing { text, caret } if editing => .Send(.Compose { text, caret })
+        .Key { key, .. } if editing => .Send(.EditKey { key, mods })
+        .Key { key, repeat } if key is .Space => if repeat { .Take } else { .Send(.Space { down: true }) }
+        .KeyUp { key } if key is .Space && !editing => .Send(.Space { down: false })
+        _ => .Pass
+    }
+}

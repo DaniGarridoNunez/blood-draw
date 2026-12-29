@@ -1,0 +1,192 @@
+/// Tests for SVG and PNG exports. The PNG ones draw in a real window that is never shown.
+namespace blood_draw
+
+priv fn board(move elements: Vec<Element>) -> App {
+    let a = App { w: 1440.0, h: 900.0 }
+    for e in move elements { let _ = a.ed.doc.add(e) }
+    a
+}
+
+/// A flat square without a wobble, so its pixels are known.
+priv fn block(x: f32, y: f32, side: f32, rgb: u32) -> Element {
+    Element { kind: .Rectangle, x, y, w: side, h: side, look: Look { stroke_color: rgb, fill_color: .Some(rgb), fill_style: .Solid, roughness: .Architect, edges: .Sharp } }
+}
+
+priv fn same_color(got: u32, want: u32) -> bool {
+    for shift in [0u32, 8, 16] {
+        let a = ((got >> shift) & 255).to_i32()
+        let b = ((want >> shift) & 255).to_i32()
+        if (a - b).abs() > 3 { return false }
+    }
+    true
+}
+
+/// The color of the exported picture at a place on the board.
+priv fn ink_at(m: view image.Image, sheet: Sheet, x: f32, y: f32) -> u32 { color_at(m, (x - sheet.area.x) / sheet.area.w, (y - sheet.area.y) / sheet.area.h) }
+
+test "the sheet holds the content with a margin at every scale" {
+    let a = board([block(100.0, 50.0, 200.0, 0x1971C2)])
+    a.export.scale = 1
+    let .Some(one) = a.sheet() else { assert false; return }
+    assert one.area.x <= 100.0 - EXPORT_MARGIN && one.area.right() >= 300.0 + EXPORT_MARGIN
+    assert one.w >= 248 && one.w < 262
+    a.export.scale = 3
+    let .Some(three) = a.sheet() else { assert false; return }
+    assert three.w == one.w * 3 && three.h == one.h * 3
+    assert App {}.sheet().is_none()
+}
+
+test "only the selection is exported when that is asked for" {
+    let a = board([block(0.0, 0.0, 100.0, 0x1971C2), block(5000.0, 0.0, 100.0, 0xE03131)])
+    a.export.scale = 1
+    a.ed.select_only(a.ed.doc.elements[1].id)
+    let .Some(all) = a.sheet() else { assert false; return }
+    a.export.selection_only = true
+    let .Some(some) = a.sheet() else { assert false; return }
+    assert all.w > 5000 && some.w < 170
+    a.ed.selection = Set.new()
+    let .Some(none) = a.sheet() else { assert false; return }
+    assert none.w == all.w
+}
+
+test "a huge drawing gets the largest scale that fits" {
+    let a = board([block(0.0, 0.0, 10.0, 0x1971C2), block(30000.0, 20000.0, 10.0, 0xE03131)])
+    a.export.scale = 3
+    let .Some(s) = a.sheet() else { assert false; return }
+    assert s.scale < 1.0
+    assert s.w.to_u64() * s.h.to_u64() <= 64000000
+    let long = board([block(0.0, 0.0, 10.0, 0x1971C2), block(300000.0, 0.0, 10.0, 0xE03131)])
+    let .Some(l) = long.sheet() else { assert false; return }
+    assert l.w <= 65535 && l.h >= 1
+}
+
+test "the SVG holds shapes, text, notes and the original image" {
+    let a = App { w: 1440.0, h: 900.0 }
+    a.ed.doc = demo_doc()
+    let png = image.png_encode(quarters(32))?
+    a.take_image("photo.png", png.clone(), false)
+    let last = a.ed.doc.elements.len() - 1
+    a.ed.doc.elements[last].angle = 0.3
+    a.ed.doc.elements[last].flip_h = true
+    a.ed.doc.elements[0].text = "A < B & \"C\""
+    let .Some(svg) = export_svg(mut a) else { assert false; return }
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+    assert svg.ends_with("</svg>\n")
+    assert svg.contains(">Web client</text>")
+    assert svg.contains(">A &lt; B &amp; &quot;C&quot;</text>")
+    assert svg.contains("Patrick Hand")
+    assert svg.contains("filter=\"url(#note)\"")
+    assert svg.contains("stroke-dasharray")
+    assert svg.contains("rotate(17.19")
+    assert svg.contains("scale(-1 1)")
+    let data = ""
+    push_base64(mut data, png)
+    assert svg.contains("href=\"data:image/png;base64,$data\"")
+    // A second copy of the picture shares its data.
+    a.act(.Duplicate)
+    let .Some(twice) = export_svg(mut a) else { assert false; return }
+    assert twice.split("<image ").len() == 2 && twice.split("<use ").len() == 3
+    // Every tag that opens also closes.
+    assert svg.split("<g").len() == svg.split("</g>").len()
+    assert svg.split("<text ").len() == svg.split("</text>").len()
+    assert !svg.contains("NaN") && !svg.contains("inf")
+
+    let paper = svg.split("<rect ").len()
+    a.export.paper = false
+    let .Some(clear) = export_svg(mut a) else { assert false; return }
+    assert clear.split("<rect ").len() == paper - 1
+    assert export_svg(mut App {}).is_none()
+}
+
+test "formats that browsers cannot show go into the SVG as PNG" {
+    let a = App { w: 1440.0, h: 900.0 }
+    a.take_image("photo.qoi", image.qoi_encode(quarters(32))?, false)
+    let .Some(svg) = export_svg(mut a) else { assert false; return }
+    assert svg.contains("href=\"data:image/png;base64,iVBOR")
+}
+
+test "a PNG export shows shapes, text and images at the asked size" {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } {
+        let a = board([block(0.0, 0.0, 100.0, 0x1971C2), Element { kind: .Text, x: 0.0, y: 140.0, w: 100.0, h: 30.0, text: "Hello", look: Look { font_size: 24.0 } }])
+        a.take_image("photo.png", image.png_encode(quarters(64))?, false)
+        a.ed.doc.elements[2].set_bounds(Bounds { x: 200.0, y: 0.0, w: 100.0, h: 100.0 })
+        let .Some(sheet) = a.sheet() else { assert false; return }
+        let m = image.decode(a.png()?, image_caps())?
+        assert m.w == sheet.w && m.h == sheet.h
+        assert same_color(ink_at(m, sheet, 50.0, 50.0), 0x1971C2)
+        assert same_color(ink_at(m, sheet, 150.0, 50.0), 0xFFFFFF)
+        assert same_color(ink_at(m, sheet, 225.0, 25.0), 0xFF0000)
+        assert same_color(ink_at(m, sheet, 275.0, 25.0), 0x00FF00)
+        assert same_color(ink_at(m, sheet, 225.0, 75.0), 0x0000FF)
+        // The word leaves dark pixels in its box.
+        let dark: u64 = 0
+        for y in 0..60 { for x in 0..160 { if (ink_at(m, sheet, x.to_f32() * 0.5, 138.0 + y.to_f32() * 0.5) >> 16) < 100 { dark += 1 } } }
+        assert dark > 100
+        for i in 0..m.pixels.len() / 4 { if m.pixels[4 * i + 3] != 255 { assert i == 0 } }
+    }
+}
+
+test "a transparent PNG keeps colors and clears the paper" {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } {
+        let half = block(150.0, 0.0, 100.0, 0xE03131)
+        half.look.opacity = 0.5
+        let a = board([block(0.0, 0.0, 100.0, 0x1971C2), half])
+        a.export = ExportSpec { scale: 1, paper: false }
+        let .Some(sheet) = a.sheet() else { assert false; return }
+        let m = image.decode(a.png()?, image_caps())?
+        let y = (50.0 - sheet.area.y) / sheet.area.h
+        assert alpha_at(m, (125.0 - sheet.area.x) / sheet.area.w, y) == 0
+        assert alpha_at(m, (50.0 - sheet.area.x) / sheet.area.w, y) == 255
+        assert same_color(color_at(m, (50.0 - sheet.area.x) / sheet.area.w, y), 0x1971C2)
+        let a8 = alpha_at(m, (200.0 - sheet.area.x) / sheet.area.w, y).to_i32()
+        assert (a8 - 128).abs() <= 3
+        assert same_color(color_at(m, (200.0 - sheet.area.x) / sheet.area.w, y), 0xE03131)
+    }
+}
+
+test "a picture larger than one tile has no gaps or steps" {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } {
+        let a = board([block(0.0, 0.0, 1500.0, 0x2F9E44)])
+        let .Some(sheet) = a.sheet() else { assert false; return }
+        assert sheet.w > 2048 && sheet.h > 2048
+        let m = render_sheet(mut a)?
+        let wrong: u64 = 0
+        for i in 60..sheet.w.to_u64() - 60 {
+            // One line across the seam, and one down it.
+            for at in [(700 * sheet.w.to_u64() + i) * 4, (i * sheet.w.to_u64() + 700) * 4, (i * sheet.w.to_u64() + i) * 4] {
+                if m.pixels[at] != m.pixels[(700 * sheet.w.to_u64() + 700) * 4] { wrong += 1 }
+            }
+        }
+        assert wrong == 0
+    }
+}
+
+test "the window never holds more textures than it may" {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } {
+        let sh = ui.Window.open(400.0, 300.0, "test", .Light, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let a = App { w: 400.0, h: 300.0 }
+        // 300 pictures in a row, of which the window shows a few at a time.
+        for i in 0..300 {
+            let px: Vec<u8> = []
+            for _ in 0..16 { for v in [(i % 256).to_u8(), (i / 256).to_u8(), 9u8, 255] { px.push(v) } }
+            let id = a.assets.add_checked("p$i.png", image.png_encode(image.Image { w: 4, h: 4, pixels: px })?)?
+            let _ = a.ed.doc.add(Element { kind: .Image, x: i.to_f32() * 200.0, y: 100.0, w: 100.0, h: 100.0, image_asset_id: .Some(id) })
+        }
+        for turn in 0..2 {
+            for i in 0..300 {
+                a.ed.cam = Camera { x: i.to_f32() * 200.0, y: 0.0, zoom: 1.0 }
+                a.replan()
+                let _ = load_textures(mut a, mut sh)
+                assert a.textures.len() <= MAX_TEXTURES
+                assert !a.scene.images().is_empty()
+                for k in a.scene.images() { if a.textures.find(k).is_none() { assert turn > 5 } }
+            }
+        }
+        a.assets.retain(Set.new())
+        let _ = a.textures.begin_frame([])
+        for id in a.textures.forget_missing(a.assets) { sh.release_image(id) }
+        assert a.textures.len() == 0
+    }
+}

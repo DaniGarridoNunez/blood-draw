@@ -1,0 +1,463 @@
+/// Tests that drive the real interface through a window without a display.
+namespace blood_draw
+
+pub struct Rig { pub app: App, pub scene: ui.Scene<Msg>, pub shell: ui.FakeShell }
+
+pub fn Rig.open(o: Options) -> Rig {
+    let r = Rig { app: start(o), scene: ui.Scene.open<Msg>(256, o.w, o.h), shell: ui.FakeShell {} }
+    r.show()
+    ui.dispatch_with(mut r.scene, mut r.app, .Start, draw, on)
+    r.show()
+    r
+}
+
+/// Draws again after a test changed the app without an input.
+pub fn Rig.redraw(mut r: Rig) {
+    r.scene.invalidate()
+    r.show()
+}
+
+/// Draws a frame, so the next input meets what the last one changed.
+pub fn Rig.show(mut r: Rig) { let _ = r.scene.step_with(r.app, mut r.shell, ui.OutlineText {}, draw) }
+
+pub fn Rig.input(mut r: Rig, ev: ui.Input) {
+    r.scene.input_with(mut r.app, ev, draw, on)
+    r.show()
+}
+
+pub fn Rig.press(mut r: Rig, p: Pt) {
+    r.input(.Move { x: p.x, y: p.y })
+    r.input(.Down { x: p.x, y: p.y })
+    r.input(.Up { x: p.x, y: p.y })
+}
+
+pub fn Rig.drag(mut r: Rig, from: Pt, to: Pt) {
+    r.input(.Move { x: from.x, y: from.y })
+    r.input(.Down { x: from.x, y: from.y })
+    for i in 1..=6 {
+        let p = from.lerp(to, i.to_f32() / 6.0)
+        r.input(.Move { x: p.x, y: p.y })
+    }
+    r.input(.Up { x: to.x, y: to.y })
+}
+
+/// The middle of the control at `path` below the root. Fails the test when it is not shown.
+pub fn Rig.find(r: Rig, path: str) -> Pt {
+    let id = ui.key("root")
+    for k in path.split("/") { id = id.child(k) }
+    let .Some(at) = r.scene.rect_of(id) else {
+        assert path == "not shown"
+        return Pt {}
+    }
+    pt(at.x + at.w / 2.0, at.y + at.h / 2.0)
+}
+
+pub fn Rig.click(mut r: Rig, path: str) { r.press(r.find(path)) }
+
+pub fn Rig.key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods) { r.input(.Key { key, mods }) }
+
+pub fn Rig.text(mut r: Rig, text: str) { r.input(.Commit { text: text.clone() }) }
+
+priv fn tool_at(r: Rig, t: Tool) -> Pt {
+    for i in 0..TOOLBAR.len() {
+        if TOOLBAR[i] == t {
+            let .Some(at) = r.scene.rect_of(ui.key("root").child("toolbar").child("bar").child("tool").index(i)) else { break }
+            return pt(at.x + at.w / 2.0, at.y + at.h / 2.0)
+        }
+    }
+    assert false
+    Pt {}
+}
+
+test "pick the Rectangle tool, drag, double-click and type a label" {
+    let r = Rig.open(Options {})
+    assert r.app.welcome
+    r.press(tool_at(r, .Rectangle))
+    assert r.app.ed.tool is .Rectangle
+    r.drag(pt(500.0, 300.0), pt(800.0, 450.0))
+    assert !r.app.welcome
+    assert r.app.ed.doc.elements.len() == 1
+    assert r.app.ed.doc.elements[0].bounds() == Bounds { x: 500.0, y: 300.0, w: 300.0, h: 150.0 }
+    r.press(pt(650.0, 375.0))
+    r.press(pt(650.0, 375.0))
+    assert r.app.edit.is_some()
+    r.text("Queue")
+    r.key(.Space, ui.Mods {})
+    r.text("1")
+    assert r.app.ed.doc.elements[0].text == "Queue 1"
+    r.key(.Escape, ui.Mods {})
+    assert r.app.edit.is_none()
+    assert r.app.ed.doc.elements[0].text == "Queue 1"
+}
+
+test "tool keys work and do nothing while a text is typed" {
+    let r = Rig.open(Options {})
+    r.key(letter('t').key, ui.Mods {})
+    assert r.app.ed.tool is .Text
+    r.press(pt(600.0, 400.0))
+    r.text("r")
+    r.key(letter('r').key, ui.Mods {})
+    assert r.app.ed.doc.elements[0].text == "r"
+    assert r.app.edit.is_some()
+    r.key(.Escape, ui.Mods {})
+    r.key(letter('o').key, ui.Mods {})
+    assert r.app.ed.tool is .Ellipse
+}
+
+test "zoom buttons, zoom keys and the wheel" {
+    let r = Rig.open(Options {})
+    r.click("bottom/zoom/in")
+    assert r.app.ed.cam.zoom == 1.25
+    r.key(letter('-').key, ui.Mods { cmd: true })
+    assert r.app.ed.cam.zoom == 1.0
+    r.click("bottom/zoom/out")
+    assert r.app.ed.cam.zoom == 0.75
+    r.click("bottom/zoom/reset")
+    assert r.app.ed.cam.zoom == 1.0
+    let y = r.app.ed.cam.y
+    r.input(.Wheel { x: 700.0, y: 500.0, dy: 40.0 })
+    assert r.app.ed.cam.y == y + 40.0
+}
+
+test "the Hand tool pans" {
+    let r = Rig.open(Options {})
+    r.press(tool_at(r, .Hand))
+    r.drag(pt(600.0, 400.0), pt(500.0, 350.0))
+    assert r.app.ed.cam.x == 100.0
+    assert r.app.ed.cam.y == 50.0
+}
+
+test "presses and scrolls on a panel do not reach the board" {
+    let r = Rig.open(Options {})
+    r.press(tool_at(r, .Rectangle))
+    let title = r.find("inspector/card/body/stroke/title")
+    r.drag(title, title.add(pt(90.0, 4.0)))
+    assert r.app.ed.doc.elements.is_empty()
+    assert r.app.welcome
+    r.input(.Wheel { x: title.x, y: title.y, dy: 40.0 })
+    assert r.app.ed.cam.y == 0.0
+}
+
+test "the menu switches to the dark theme" {
+    let r = Rig.open(Options {})
+    r.click("document/card/menu")
+    assert r.app.overlay is .Menu
+    r.click("modal/frame/card/body/columns/canvas/theme/choice/dark")
+    assert r.app.ed.prefs.theme is .Dark
+    assert r.app.overlay is .None
+    r.key(letter('D').key, ui.Mods { shift: true })
+    assert r.app.ed.prefs.theme is .Light
+}
+
+test "a press outside closes the menu and draws nothing" {
+    let r = Rig.open(Options {})
+    r.press(tool_at(r, .Rectangle))
+    r.click("document/card/menu")
+    r.press(pt(900.0, 700.0))
+    assert r.app.overlay is .None
+    assert r.app.ed.doc.elements.is_empty()
+}
+
+test "the command palette opens, filters and runs" {
+    let r = Rig.open(Options {})
+    r.key(letter('k').key, ui.Mods { cmd: true })
+    assert r.app.overlay is .Palette
+    r.text("grid")
+    assert r.app.query == "grid"
+    assert search_commands("grid").len() == 2
+    r.key(.Down, ui.Mods {})
+    assert r.app.pick == 1
+    r.key(.Enter, ui.Mods {})
+    assert r.app.overlay is .None
+    assert r.app.ed.prefs.snap_to_grid
+    r.key(letter('g').key, ui.Mods {})
+    assert !r.app.ed.prefs.grid_visible
+}
+
+test "Escape closes the palette and gives the keys back to the board" {
+    let r = Rig.open(Options {})
+    r.key(letter('/').key, ui.Mods { cmd: true })
+    r.text("x")
+    r.key(.Escape, ui.Mods {})
+    assert r.app.overlay is .None
+    r.key(letter('d').key, ui.Mods {})
+    assert r.app.ed.tool is .Diamond
+}
+
+test "Find selects the shape that holds the text" {
+    let r = Rig.open(Options { demo: true })
+    r.key(letter('f').key, ui.Mods { cmd: true })
+    r.text("postgres")
+    let .Some(i) = r.app.ed.single() else { assert false; return }
+    assert r.app.ed.doc.elements[i].text == "Postgres"
+}
+
+test "the inspector styles the selection" {
+    let r = Rig.open(Options {})
+    r.press(tool_at(r, .Rectangle))
+    r.drag(pt(500.0, 300.0), pt(800.0, 450.0))
+    r.click("inspector/card/body/fill-width/style/row/solid")
+    assert r.app.ed.doc.elements[0].look.fill_style is .Solid
+    r.click("inspector/card/body/dash-rough/dash/row/dashed")
+    assert r.app.ed.doc.elements[0].look.stroke_style is .Dashed
+    let bar = r.find("inspector/card/body/opacity/slider")
+    r.drag(bar, bar.add(pt(-36.0, 0.0)))
+    let o = r.app.ed.doc.elements[0].look.opacity
+    assert o > 0.15 && o < 0.35
+    assert r.app.ed.history.undo.len() == 4
+    r.click("inspector/card/actions/duplicate")
+    assert r.app.ed.doc.elements.len() == 2
+}
+
+test "undo and redo buttons" {
+    let r = Rig.open(Options {})
+    r.press(tool_at(r, .Ellipse))
+    r.drag(pt(500.0, 300.0), pt(800.0, 450.0))
+    r.click("bottom/history/undo")
+    assert r.app.ed.doc.elements.is_empty()
+    r.click("bottom/history/redo")
+    assert r.app.ed.doc.elements.len() == 1
+}
+
+test "reset asks first when there is something to lose" {
+    let r = Rig.open(Options { demo: true })
+    r.app.act(.SelectAll)
+    r.app.act(.Duplicate)
+    r.redraw()
+    r.click("document/card/menu")
+    r.click("modal/frame/card/body/columns/document/reset")
+    assert r.app.overlay is .Unsaved(.Reset)
+    r.click("modal/frame/card/buttons/cancel")
+    assert !r.app.ed.doc.elements.is_empty()
+    r.app.act(.AskReset)
+    r.redraw()
+    r.click("modal/frame/card/buttons/discard")
+    assert r.app.ed.doc.elements.is_empty()
+}
+
+test "the minimap moves the board" {
+    let r = Rig.open(Options { demo: true })
+    r.click("bottom/zoom/map")
+    let before = r.app.ed.cam
+    let .Some(map) = r.scene.rect_of(ui.key("root").child("minimap").child("card").child("map")) else { assert false; return }
+    r.press(pt(map.x + 3.0, map.y + 3.0))
+    assert r.app.ed.cam != before
+    assert r.app.ed.cam.zoom == before.zoom
+}
+
+test "a note partly left of and above the window is laid out at its negative position" {
+    let r = Rig.open(Options {})
+    let _ = r.app.ed.doc.add(Element { kind: .StickyNote, x: -60.0, y: -40.0, w: 180.0, h: 180.0 })
+    r.app.replan()
+    r.scene.invalidate()
+    r.show()
+    let id = board_id().child("notes").index(0).child("x").index(0).child("y").child("note")
+    let .Some(at) = r.scene.rect_of(id) else { assert false; return }
+    assert at.x == -60.0
+    assert at.y == -40.0
+    assert at.w == 180.0
+    assert at.h == 180.0
+}
+
+test "zen mode hides the panels and the shortcuts window opens with a question mark" {
+    let r = Rig.open(Options {})
+    r.key(letter('z').key, ui.Mods {})
+    assert !r.app.ed.prefs.zen_mode
+    r.key(letter('z').key, ui.Mods { opt: true })
+    assert r.scene.rect_of(ui.key("root").child("toolbar")).is_none()
+    r.key(letter('z').key, ui.Mods { opt: true })
+    assert r.scene.rect_of(ui.key("root").child("toolbar")).is_some()
+    r.key(letter('?').key, ui.Mods { shift: true })
+    assert r.app.overlay is .Shortcuts
+}
+
+test "every state draws in a small window too" {
+    let small = Options { demo: true, w: 760.0, h: 520.0 }
+    let r = Rig.open(small)
+    r.app.act(.SelectAll)
+    for o in [Overlay.Menu, Overlay.Context { x: 700.0, y: 500.0 }, Overlay.Palette, Overlay.Find, Overlay.Shortcuts, Overlay.Color(.Fill), Overlay.Unsaved(.Exit), Overlay.Restore, Overlay.Export, Overlay.Files] {
+        r.app.overlay = o
+        r.scene.invalidate()
+        r.show()
+        assert r.scene.rect_of(ui.key("root").child("modal").child("frame").child("card")).is_some()
+    }
+}
+
+test "options are read and mistakes are named" {
+    let o = parse_options(["--headless-render", "out.png", "--frames", "3", "--width", "800", "--height", "600", "--demo", "--dark"])?
+    assert o.png == "out.png"
+    assert o.frames == 3
+    assert o.w == 800.0
+    assert o.h == 600.0
+    assert o.demo && o.dark
+    assert parse_options(["board.blooddraw"])?.open == "board.blooddraw"
+    let p = parse_options(["--demo", "--insert-image", "a.bmp", "--insert-image", "b.png", "--export-png", "o.png", "--scale", "3", "--transparent", "--export-svg", "o.svg"])?
+    assert p.images == ["a.bmp", "b.png"]
+    assert p.export_png == "o.png" && p.export_svg == "o.svg"
+    assert p.scale == 3 && p.transparent
+    for bad in ["--scale 4", "--insert-image", "--frames 0", "--width wide", "--headless-render", "--nope"] {
+        assert (try parse_options(bad.split(" "))).ok().is_none()
+    }
+}
+
+test "the export window sets format, scale, content and background" {
+    let r = Rig.open(Options { demo: true })
+    r.app.act(.SelectAll)
+    r.app.act(.ExportPng)
+    r.scene.invalidate()
+    r.show()
+    assert r.app.overlay is .Export
+    let card = "modal/frame/card"
+    let .Some(two) = r.app.sheet() else { assert false; return }
+    r.click("$card/scale/choices/3×")
+    let .Some(three) = r.app.sheet() else { assert false; return }
+    assert three.w == two.w / 2 * 3
+    r.click("$card/scope/choices/Selection only")
+    r.click("$card/paper/choices/Transparent")
+    assert r.app.export == ExportSpec { format: .Png, scale: 3, selection_only: true, paper: false }
+    r.app.requests.clear()
+    r.click("$card/buttons/copy")
+    assert r.app.requests == [Request.CopyPng]
+    r.app.requests.clear()
+    r.app.act(.ExportPng)
+    r.scene.invalidate()
+    r.show()
+    r.click("$card/format/choices/SVG")
+    r.click("$card/buttons/file")
+    assert r.app.requests == [Request.Ask(.ExportSvg)]
+}
+
+test "Escape closes every window over the board, and Enter confirms" {
+    let r = Rig.open(Options { demo: true })
+    for o in [Overlay.Menu, Overlay.Context { x: 700.0, y: 500.0 }, Overlay.Palette, Overlay.Find, Overlay.Shortcuts, Overlay.Color(.Stroke), Overlay.Unsaved(.Exit), Overlay.Export, Overlay.Files] {
+        r.app.overlay = o
+        r.scene.invalidate()
+        r.show()
+        r.key(.Escape, ui.Mods {})
+        assert r.app.overlay is .None
+    }
+    // Enter saves, which asks for a name first. The board is still there.
+    r.app.act(.SelectAll)
+    r.app.act(.Duplicate)
+    r.app.act(.AskReset)
+    r.redraw()
+    r.key(.Enter, ui.Mods {})
+    assert r.app.requests == [Request.Ask(.SaveAs)]
+    assert !r.app.ed.doc.elements.is_empty()
+}
+
+test "welcome actions start sketching, place a note and open the file browser" {
+    for mac in [false, true] {
+        let r = Rig.open(Options { w: 900.0, h: 600.0 })
+        r.app.mac = mac
+        r.redraw()
+        r.click("welcome/start/draw")
+        assert r.app.ed.tool is .Freedraw
+        assert r.scene.rect_of(ui.key("root").child("welcome")).is_none()
+        assert r.scene.rect_of(ui.key("root").child("guide")).is_some()
+        r.key(.Escape, ui.Mods {})
+        r.click("welcome/start/note")
+        assert r.app.ed.tool is .StickyNote
+        r.press(pt(360.0, 240.0))
+        assert r.app.ed.doc.elements.len() == 1 && r.app.ed.doc.elements[0].kind is .StickyNote
+        let fresh = Rig.open(Options { w: 900.0, h: 600.0, dark: true })
+        fresh.app.mac = mac
+        fresh.redraw()
+        fresh.click("welcome/start/open")
+        assert fresh.app.requests == [Request.Ask(.Open)]
+    }
+}
+
+test "a dock pin keeps the active tool and the inspector can swap sides with the map" {
+    for mac in [false, true] {
+        let r = Rig.open(Options { w: 900.0, h: 600.0 })
+        r.app.mac = mac
+        r.redraw()
+        r.press(tool_at(r, .Rectangle))
+        let .Some(lock) = r.scene.rect_of(ui.key("root").child("toolbar").child("bar").child("tool").index(TOOLBAR.len())) else { assert false; return }
+        r.press(pt(lock.x + 18.0, lock.y + 18.0))
+        r.drag(pt(300.0, 150.0), pt(530.0, 300.0))
+        assert r.app.ed.tool_locked && r.app.ed.tool is .Rectangle
+        r.press(tool_at(r, .Select))
+        r.app.act(.SelectAll)
+        r.redraw()
+        r.click("bottom/zoom/map")
+        assert r.find("minimap/card").x < 260.0 && r.find("inspector/card").x > 640.0
+        r.click("inspector/card/heading/side")
+        assert r.find("minimap/card").x > 640.0 && r.find("inspector/card").x < 260.0
+        r.click("inspector/card/heading/fit")
+        let b = r.app.ed.cam.bounds_to_screen(r.app.ed.doc.elements[0].bounds())
+        assert b.x >= 260.0 && b.right() < r.app.w
+        r.click("inspector/card/actions/duplicate")
+        assert r.app.ed.doc.elements.len() == 2
+    }
+}
+
+test "every quick utility invokes its command and the compact menu shows both columns" {
+    for mac in [false, true] {
+        let r = Rig.open(Options { w: 900.0, h: 600.0, demo: true })
+        r.app.mac = mac
+        r.redraw()
+        r.click("utilities/card/theme")
+        assert r.app.ed.prefs.theme is .Dark
+        for (path, overlay) in [("commands", Overlay.Palette), ("find", Overlay.Find), ("help", Overlay.Shortcuts), ("export", Overlay.Export)] {
+            r.click("utilities/card/$path")
+            assert r.app.overlay == overlay
+            r.key(.Escape, ui.Mods {})
+        }
+        r.click("document/card/menu")
+        let body = ui.key("root").child("modal").child("frame").child("card").child("body")
+        assert r.scene.scroll_range_of(body).is_none()
+        assert r.find("modal/frame/card/body/columns/document/reset").y < r.app.dock_y()
+        r.click("modal/frame/card/body/columns/canvas/map")
+        assert r.app.ed.prefs.minimap_visible
+        r.click("document/card/save")
+        assert r.app.requests == [Request.Ask(.SaveAs)]
+    }
+}
+
+test "the shortcut reference accepts clicks and arrow keys without scrolling" {
+    for mac in [true, false] {
+        let r = Rig.open(Options { w: 900.0, h: 600.0 })
+        r.app.mac = mac
+        r.app.act(.OpenShortcuts)
+        r.redraw()
+        let card = ui.key("root").child("modal").child("frame").child("card")
+        assert r.scene.scroll_range_of(card.child("body")).is_none()
+        r.click("modal/frame/card/tabs/Arrange & view")
+        assert r.app.shortcut_tab == 1
+        r.key(.Right, ui.Mods {})
+        assert r.app.shortcut_tab == 2
+        r.key(.Right, ui.Mods {})
+        assert r.app.shortcut_tab == 0
+        r.key(.Escape, ui.Mods {})
+        assert r.app.overlay is .None
+    }
+}
+
+test "the command palette follows the wheel without moving the board" {
+    let r = Rig.open(Options { w: 900.0, h: 600.0 })
+    r.click("utilities/card/commands")
+    let at = r.find("modal/frame/card/rows")
+    let cam = r.app.ed.cam
+    r.input(.Wheel { x: at.x, y: at.y, dy: 40.0 })
+    assert r.app.pick == 1 && r.app.ed.cam == cam
+    r.key(.Enter, ui.Mods {})
+    assert r.app.ed.tool == TOOLBAR[1] && r.app.overlay is .None
+}
+
+test "wide images land beside either inspector and fit above the overview" {
+    for mac in [false, true] {
+        for left in [false, true] {
+            let a = App { mac, w: 900.0, h: 600.0, panel_left: left }
+            let _ = a.take_image("wide.bmp", test_bmp(800, 400), false)
+            let b = a.ed.doc.elements[0].bounds()
+            let placed = a.ed.cam.bounds_to_screen(b)
+            if left { assert placed.x > PANEL_W + EDGE } else { assert placed.right() < a.w - PANEL_W - EDGE }
+            a.act(.ToggleMinimap)
+            a.act(.ZoomSelection)
+            let fit = a.ed.cam.bounds_to_screen(b)
+            assert fit.bottom() < a.map_top() && fit.y > Skin.of(a).top() + 44.0
+        }
+    }
+}

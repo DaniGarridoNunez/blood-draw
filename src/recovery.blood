@@ -1,0 +1,112 @@
+/// A copy of the unsaved drawing in the cache folder, for the case that the program ends without
+/// a chance to ask. Every open window has its own file and holds a lock while it runs, so a file
+/// without a lock is what a crash left behind.
+namespace blood_draw
+
+/// Which state of the drawing something was done for.
+@derive(Copy, Eq, Show)
+pub struct WorkMark { pub rev: u64 = 0, pub keystrokes: u64 = 0, pub bg: CanvasBg = CanvasBg {} }
+
+pub fn App.work_mark(a: App) -> WorkMark { WorkMark { rev: a.ed.rev, keystrokes: a.keystrokes, bg: a.ed.prefs.bg } }
+
+/// Nanoseconds without a change before the copy is written, and the longest wait while changes go on.
+pub const RECOVERY_QUIET: u64 = 3_000_000_000
+pub const RECOVERY_LONGEST: u64 = 20_000_000_000
+/// A drawing that takes long to write waits this many times as long until the next copy.
+priv const RECOVERY_REST: u64 = 20
+/// Windows that can be open at once and still have a file each.
+priv const RECOVERY_SLOTS: u64 = 16
+
+/// Writes and removes the recovery file of one window.
+pub struct Keeper {
+    /// Empty when no file could be claimed. Nothing is kept then.
+    pub path: str = ""
+    lock: Vec<std.os.Fd> = []
+    pub on_disk: bool = false
+    seen: WorkMark = WorkMark {}
+    written: Option<WorkMark> = .None
+    changed_at: u64 = 0
+    waiting_since: Option<u64> = .None
+    rest_until: u64 = 0
+}
+
+priv fn slot_path(folder: str, ix: u64) -> str { if ix == 0 { "$folder/recovery.bdraw" } else { "$folder/recovery-${ix + 1}.bdraw" } }
+
+/// Claims a recovery file. With `restore` it prefers one that an ended program left behind.
+pub fn claim_recovery(folder: str, restore: bool) -> Keeper needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(folder)).ok().is_none() { return Keeper {} }
+    for pass in 0..2u64 {
+        // The first pass looks for a file that was left behind, the second for a free place.
+        let full = pass == 0
+        if full && !restore { continue }
+        for ix in 0..RECOVERY_SLOTS {
+            let path = slot_path(folder, ix)
+            if is_file(path) != full { continue }
+            let .Some(fd) = (try std.sys.Fs.open("$path.lock", .ReadWriteCreate)).ok() else { continue }
+            if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).ok().is_none() {
+                let _ = (try std.sys.Fs.close(move fd)).ok()
+                continue
+            }
+            let k = Keeper { path, on_disk: full }
+            k.lock.push(fd)
+            return k
+        }
+    }
+    Keeper {}
+}
+
+/// Reads the file that was left behind. A damaged one is put aside, so it is not offered again.
+pub fn Keeper.left_behind(mut k: Keeper) -> Option<Board> needs { std.sys.Fs } {
+    if !k.on_disk { return .None }
+    if (try std.sys.Fs.read_regular_bounded(k.path, MAX_BOARD_BYTES)).ok() is .Some(raw) && (try decode_board(raw)).ok() is .Some(board) {
+        if !board.doc.elements.is_empty() { return .Some(move board) }
+        k.clear()
+        return .None
+    }
+    let _ = (try std.sys.Fs.rename(k.path, "${k.path}.damaged")).ok()
+    k.on_disk = false
+    .None
+}
+
+/// Removes the file, because nothing is unsaved now.
+pub fn Keeper.clear(mut k: Keeper) needs { std.sys.Fs } {
+    if k.on_disk { let _ = (try std.sys.Fs.remove(k.path)).ok() }
+    k.on_disk = false
+    k.written = .None
+    k.waiting_since = .None
+}
+
+/// Runs on every turn of the loop. Writes the drawing a few seconds after a change, and removes
+/// the copy once the drawing is saved.
+pub fn Keeper.tick(mut k: Keeper, a: App, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    // While the restore question is open the file is the only copy of that drawing.
+    if k.path.is_empty() || a.recovered.is_some() { return }
+    let mark = a.work_mark()
+    if !a.dirty() {
+        if k.on_disk || k.waiting_since.is_some() { k.clear() }
+        k.seen = mark
+        return
+    }
+    if mark != k.seen || (k.written.is_none() && k.waiting_since.is_none()) {
+        k.seen = mark
+        k.changed_at = now
+        if k.waiting_since.is_none() { k.waiting_since = .Some(now) }
+    }
+    let .Some(since) = k.waiting_since else { return }
+    let due = now - k.changed_at >= RECOVERY_QUIET || now - since >= RECOVERY_LONGEST
+    if !due || now < k.rest_until || !(a.gesture is .None) { return }
+    let began = std.sys.Clock.now()
+    let whole = encode_board(a.ed.doc, a.ed.prefs, a.ed.cam, a.assets, a.board_name)
+    let kept = whole.len() <= MAX_BOARD_BYTES && (try std.sys.Fs.write_atomic(k.path, std.bytes.of_str(whole))).ok().is_some()
+    k.rest_until = now + (std.sys.Clock.now() - began) * RECOVERY_REST
+    if kept { k.on_disk = true } else { k.rest_until += RECOVERY_LONGEST }
+    k.written = .Some(mark)
+    k.waiting_since = .None
+}
+
+/// Lets go of the file when the window closes. The copy stays only when it was offered and the
+/// user has not answered yet.
+pub fn Keeper.close(move k: Keeper, a: App) needs { std.sys.Fs } {
+    if a.recovered.is_none() && a.exit_approved { k.clear() }
+    for fd in move k.lock { let _ = (try std.sys.Fs.close(move fd)).ok() }
+}

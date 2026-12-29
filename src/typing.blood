@@ -1,0 +1,231 @@
+/// Typing on the board: starting and ending the inline editor, its keys, text that an input
+/// method is still composing, and the shortcuts that work while a text is open.
+namespace blood_draw
+
+/// Text an input method shows but has not committed. `caret` is a byte offset in it.
+@derive(Eq, Show)
+pub struct Preedit { pub text: str, pub caret: u64 }
+
+/// The open text as it is shown, with the composed part in its place.
+pub struct Typed {
+    pub e: Element
+    pub t: TextEdit
+    /// The bytes the input method may still change.
+    pub mark: Option<(u64, u64)> = .None
+}
+
+/// Starts typing into element `id` with the text `anchor..caret` selected.
+pub fn App.edit_element(mut a: App, id: u64, anchor: u64, caret: u64) {
+    a.finish_edit()
+    a.ed.begin()
+    a.ed.select_only(id)
+    a.ed.tool = .Select
+    a.edit = .Some(TextEdit { id, caret, anchor })
+    a.typing = Typing {}
+    a.welcome = false
+    a.focus = .Some(.Board)
+}
+
+/// Puts an empty text at `at` and starts typing into it.
+pub fn App.add_text(mut a: App, at: Pt) {
+    a.finish_edit()
+    a.ed.begin()
+    let size = a.ed.look.font_size
+    let id = a.ed.doc.add(Element { kind: .Text, x: at.x, y: at.y - size * LINE_HEIGHT / 2.0, h: size * LINE_HEIGHT, look: a.ed.look })
+    let locked_tool = a.ed.tool_locked && a.ed.tool is .Text
+    a.edit_element(id, 0, 0)
+    if locked_tool { a.ed.tool = .Text }
+}
+
+/// Ends typing. What an input method shows is kept, and an empty text element goes away.
+pub fn App.finish_edit(mut a: App) {
+    if a.edit.is_none() { return }
+    if std.mem.replace(mut a.preedit, .None) is .Some(p) { a.type_text(p.text) }
+    a.drop_blank_text()
+    a.edit = .None
+    a.typing = Typing {}
+    a.ed.commit()
+}
+
+/// Makes the open text as it is now a state of the drawing of its own, and typing goes on. Without
+/// this a save in the middle of a text could not be told from the drawing before it.
+pub fn App.settle_text(mut a: App) {
+    if a.edit.is_none() { return }
+    let (doc, selection) = (a.ed.doc.clone(), a.ed.selection.clone())
+    a.drop_blank_text()
+    a.ed.commit()
+    a.ed.begin()
+    a.ed.doc = doc
+    a.ed.selection = selection
+}
+
+priv fn App.drop_blank_text(mut a: App) {
+    let .Some(id) = a.blank_text() else { return }
+    a.ed.doc = a.whole_doc()
+    let _ = a.ed.selection.remove(id)
+}
+
+/// The open text element while it has no letters.
+priv fn App.blank_text(a: App) -> Option<u64> {
+    let .Some(t) = a.edit else { return .None }
+    let .Some(i) = a.ed.doc.index_of(t.id) else { return .None }
+    let e = a.ed.doc.elements[i]
+    if e.kind is .Text && e.text.trim().is_empty() { .Some(t.id) } else { .None }
+}
+
+/// The drawing as a file holds it: with the open text, unless that has no letters.
+pub fn App.whole_doc(a: App) -> Doc {
+    let out = a.ed.doc.clone()
+    if a.blank_text() is .Some(id) {
+        let gone: Set<u64> = Set.new()
+        let _ = gone.insert(id)
+        out.remove_all(gone)
+    }
+    out
+}
+
+/// Settles a change of the open text: the element fits it, arrows follow, and undo learns of it.
+priv fn App.typed_to(mut a: App, i: u64, t: TextEdit, move before: TextState, run: TypingRun) {
+    a.edit = .Some(t)
+    let changed = a.ed.doc.elements[i].text != before.text
+    a.typing.note(before, a.ed.doc.elements[i].text, t.caret, run)
+    if !changed { return }
+    a.keystrokes += 1
+    a.ed.doc.elements[i].fit_text()
+    a.reroute_one(t.id)
+}
+
+/// Text from the keyboard, an input method or the clipboard.
+pub fn App.type_text(mut a: App, text: str) {
+    a.preedit = .None
+    let .Some(t) = a.edit else { return }
+    let .Some(i) = a.ed.doc.index_of(t.id) else { return }
+    let before = t.state(a.ed.doc.elements[i].text)
+    // A frame title is one line.
+    let clean = if a.ed.doc.elements[i].kind is .Frame { text.replace("\r", "").replace("\n", " ") } else { text.replace("\r\n", "\n") }
+    let one = !t.has_range() && !clean.is_empty() && glyph_end(std.bytes.of_str(clean), 0) == clean.len()
+    t.replace(mut a.ed.doc.elements[i].text, clean)
+    a.typed_to(i, t, before, if one { .Insert } else { .None })
+}
+
+pub fn App.edit_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) {
+    let .Some(t) = a.edit else { return }
+    let .Some(i) = a.ed.doc.index_of(t.id) else { return }
+    let one_line = a.ed.doc.elements[i].kind is .Frame
+    if key is .Escape || (key is .Enter && (mods.cmd || one_line)) {
+        a.finish_edit()
+        return
+    }
+    if a.edit_chord(t, i, key, mods) { return }
+    let before = t.state(a.ed.doc.elements[i].text)
+    let had = t.has_range()
+    if !t.key(mut a.ed.doc.elements[i], key, mods, a.mac) { return }
+    let run: TypingRun = if had { .None } else if key is .Backspace | .Delete { .Delete } else { .Insert }
+    a.typed_to(i, t, before, run)
+}
+
+/// The clipboard, undo and app shortcuts inside the inline editor. Returns whether the key was one.
+priv fn App.edit_chord(mut a: App, t: TextEdit, i: u64, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match ui.edit_key_on(key, mods, a.mac) {
+        .Copy | .Cut => {
+            let (from, to) = t.range()
+            if from == to { return true }
+            a.requests.push(.CopyText(a.ed.doc.elements[i].text[from..to].clone()))
+            if !(ui.edit_key_on(key, mods, a.mac) is .Cut) { return true }
+            let before = t.state(a.ed.doc.elements[i].text)
+            let edit = t
+            edit.replace(mut a.ed.doc.elements[i].text, "")
+            a.typed_to(i, edit, before, .None)
+            return true
+        }
+        .Paste => {
+            a.requests.push(.PasteText)
+            return true
+        }
+        .Undo | .Redo => {
+            let back = ui.edit_key_on(key, mods, a.mac) is .Undo
+            let edit = t
+            if a.typing.step(mut edit, mut a.ed.doc.elements[i].text, back) {
+                a.edit = .Some(edit)
+                a.keystrokes += 1
+                a.ed.doc.elements[i].fit_text()
+                a.reroute_one(t.id)
+            } else { a.say(if back { "Nothing more to undo in this text" } else { "Nothing to redo in this text" }) }
+            return true
+        }
+        .Move { .. } | .Delete { .. } | .SelectAll => return false
+        .Pass => ()
+    }
+    let .Char { ch } = key else { return false }
+    if !mods.cmd { return false }
+    // Shift and Caps Lock can make the letter a capital one.
+    let plain_key = ui.KeyIn.Char { ch: if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch } }
+    // Commands for the file, the view and the windows run from here. Most of them end typing.
+    for c in commands() {
+        if !(c.section is .File | .View | .Help) { continue }
+        if c.chords.any({ k => k.key == plain_key && k.mods == mods }) {
+            a.act(c.action)
+            return true
+        }
+    }
+    true
+}
+
+/// The widest a pasted text gets before its lines wrap.
+priv const PASTE_WRAP: f32 = 560.0
+
+/// Text from the system clipboard goes into the inline editor, or becomes a new text element
+/// at `at`.
+pub fn App.paste_text(mut a: App, text: str, at: Pt) {
+    if text.is_empty() { return }
+    if a.edit.is_some() {
+        a.type_text(text)
+        return
+    }
+    a.add_text(at)
+    let .Some(t) = a.edit else { return }
+    if a.ed.doc.index_of(t.id) is .Some(i) {
+        let look = a.ed.doc.elements[i].look
+        let widest: f32 = 0.0
+        for l in break_lines(text, look.font_family, look.font_size, .None) { widest = std.f32.max(widest, l.w) }
+        if widest > PASTE_WRAP { a.ed.doc.elements[i].wrap_width = PASTE_WRAP }
+    }
+    a.type_text(text)
+}
+
+/// The open text with the composed part in it, for the screen only.
+pub fn App.typed(a: App) -> Option<Typed> {
+    let .Some(t) = a.edit else { return .None }
+    let .Some(i) = a.ed.doc.index_of(t.id) else { return .None }
+    let e = a.ed.doc.elements[i].clone()
+    let .Some(p) = a.preedit else { return .Some(Typed { e, t }) }
+    let (from, _) = t.range()
+    let shown = t
+    shown.replace(mut e.text, p.text)
+    shown.move_to(from + std.num.min(p.caret, p.text.len()), false)
+    e.fit_text()
+    .Some(Typed { e, t: shown, mark: .Some((from, from + p.text.len())) })
+}
+
+/// Where the caret stands on the screen.
+pub fn Typed.caret_box(y: Typed, cam: Camera) -> Bounds {
+    if y.e.kind is .Frame {
+        let b = cam.bounds_to_screen(y.e.title_bounds(cam.zoom))
+        return Bounds { x: b.x + text_width(y.e.text[0..y.t.caret], .Normal, FRAME_TITLE_PT), y: b.y + 1.0, w: 0.0, h: b.h - 2.0 }
+    }
+    let pitch = y.e.look.font_size * LINE_HEIGHT
+    let p = y.e.caret_pos(y.t.caret)
+    cam.bounds_to_screen(Bounds { x: p.x, y: p.y + pitch * 0.1, w: 0.0, h: pitch * 0.8 })
+}
+
+/// What the input method needs to put its window next to the caret: the caret's box, and the
+/// selection counted in UTF-16 units.
+pub fn App.ime_cursor(a: App) -> Option<ui.ImeCursor> {
+    if !(a.overlay is .None) { return .None }
+    let .Some(y) = a.typed() else { return .None }
+    let b = y.caret_box(a.ed.cam)
+    let bytes = std.bytes.of_str(y.e.text)
+    let (from, to) = y.t.range()
+    let units = [ui.edit_utf16(bytes, 0, bytes.len(), from), ui.edit_utf16(bytes, 0, bytes.len(), to)]
+    .Some(ui.ImeCursor.at(ui.Rect.new(b.x, b.y, 2.0, b.h), units[0], units[1]))
+}

@@ -1,0 +1,186 @@
+/// The window for a color of one's own: a wide palette, a hex field and the colors used last.
+namespace blood_draw
+
+/// Colors that `recent_colors` keeps.
+pub const RECENT_MAX: u64 = 10
+
+/// Five shades of twelve hues and of gray, from light to dark, one hue per column.
+priv const SHADES: [[u32; 5]; 13] = [
+    [0xF8F9FA, 0xE9ECEF, 0xCED4DA, 0x868E96, 0x343A40],
+    [0xF8F1EE, 0xEADDD7, 0xD2BAB0, 0xA18072, 0x846358],
+    [0xFFF5F5, 0xFFC9C9, 0xFF8787, 0xFA5252, 0xE03131],
+    [0xFFF0F6, 0xFCC2D7, 0xF783AC, 0xE64980, 0xC2255C],
+    [0xF8F0FC, 0xEEBEFA, 0xDA77F2, 0xBE4BDB, 0x9C36B5],
+    [0xF3F0FF, 0xD0BFFF, 0x9775FA, 0x7950F2, 0x6741D9],
+    [0xE7F5FF, 0xA5D8FF, 0x4DABF7, 0x228BE6, 0x1971C2],
+    [0xE3FAFC, 0x99E9F2, 0x3BC9DB, 0x15AABF, 0x0C8599],
+    [0xE6FCF5, 0x96F2D7, 0x38D9A9, 0x12B886, 0x099268],
+    [0xEBFBEE, 0xB2F2BB, 0x69DB7C, 0x40C057, 0x237A35],
+    [0xFFF9DB, 0xFFEC99, 0xFFD43B, 0xFAB005, 0xF08C00],
+    [0xFFF4E6, 0xFFD8A8, 0xFFA94D, 0xFD7E14, 0xE8590C],
+    [0xFFFFFF, 0xBFBFBF, 0x7F7F7F, 0x3F3F3F, 0x1E1E1E],
+]
+
+/// `#1971C2`.
+pub fn hex_name(rgb: u32) -> str {
+    let ink = Ink.rgb(rgb)
+    "#${std.enc.hex_str_in([ink.r, ink.g, ink.b], .Upper)}"
+}
+
+/// Reads `#RRGGBB` or `#RGB`, with or without the sign.
+pub fn read_hex(text: str) -> Option<u32> {
+    let t = text.trim()
+    let digits = if t.starts_with("#") { t[1..t.len()].clone() } else { t.clone() }
+    if digits.len() != 6 && digits.len() != 3 { return .None }
+    let out: u32 = 0
+    for b in std.bytes.of_str(digits) {
+        let .Some(n) = std.enc.hex_nibble(b) else { return .None }
+        out = (out << 4) | n.to_u32()
+        if digits.len() == 3 { out = (out << 4) | n.to_u32() }
+    }
+    .Some(out)
+}
+
+pub fn ColorSlot.edit(s: ColorSlot, rgb: u32) -> LookEdit { if s is .Stroke { .Stroke(rgb) } else { .Fill(.Some(rgb)) } }
+
+/// The color a slot has now. None is transparent.
+pub fn App.slot_color(a: App, s: ColorSlot) -> Option<u32> { if s is .Stroke { .Some(a.ed.shown_look().stroke_color) } else { a.shown_fill() } }
+
+/// The fill the inspector marks. A note without one of its own is yellow.
+pub fn App.shown_fill(a: App) -> Option<u32> {
+    let look = a.ed.shown_look()
+    if look.fill_color.is_some() { return look.fill_color }
+    if a.only_notes() { .Some(STICKY_FILL) } else { .None }
+}
+
+/// Whether the inspector is about notes and nothing else.
+pub fn App.only_notes(a: App) -> bool {
+    if a.ed.selection.is_empty() { return a.ed.tool is .StickyNote }
+    !a.ed.any_selected({ e => !(e.kind is .StickyNote) })
+}
+
+/// Whether the inspector offers `rgb` as one of its swatches.
+pub fn ColorSlot.offers(s: ColorSlot, rgb: u32) -> bool {
+    let row = if s is .Stroke { STROKE_SWATCHES } else { FILL_SWATCHES }
+    row.any({ c => c == rgb })
+}
+
+pub fn App.open_color(mut a: App, slot: ColorSlot) {
+    a.overlay = .Color(slot)
+    a.fill_hex(a.slot_color(slot))
+    a.focus = .Some(.Hex)
+}
+
+/// Puts `color` into the hex field and selects it, so typing replaces it.
+priv fn App.fill_hex(mut a: App, color: Option<u32>) {
+    a.hex_text.set(match color { .Some(c) => hex_name(c), .None => "" })
+    a.hex_text.select_all()
+}
+
+/// Keeps the window open after a press on a color, so another one can be tried.
+pub fn App.picked_color(mut a: App, slot: ColorSlot, edit: LookEdit) {
+    let color: Option<u32> = match edit { .Stroke(c) => .Some(c), .Fill(f) => f, _ => .None }
+    a.overlay = .Color(slot)
+    a.focus = .Some(.Hex)
+    a.fill_hex(color)
+    if color is .Some(c) { a.remember_color(slot, c) }
+}
+
+/// Puts a color that has no swatch of its own first in the recent ones.
+pub fn App.remember_color(mut a: App, slot: ColorSlot, rgb: u32) {
+    if slot.offers(rgb) { return }
+    let kept: Vec<u32> = [rgb]
+    for c in a.recent_colors { if c != rgb && kept.len() < RECENT_MAX { kept.push(c) } }
+    a.recent_colors = kept
+}
+
+/// Shows the color while it is typed, as soon as the text names one.
+pub fn App.type_hex(mut a: App, change: ui.FieldChange) {
+    let _ = a.hex_text.apply_change(change)
+    let text = a.hex_text.value
+    let .Color(slot) = a.overlay else { return }
+    // Three digits may be the start of six, so they count only when Enter ends them.
+    if text.trim().replace("#", "").len() == 6 && read_hex(text) is .Some(rgb) { a.put_color(slot, rgb) }
+}
+
+pub fn App.put_color(mut a: App, slot: ColorSlot, rgb: u32) {
+    if a.slot_color(slot) == .Some(rgb) { return }
+    let own = a.edit.is_none()
+    if own { a.ed.begin() }
+    a.ed.set_look(slot.edit(rgb))
+    if own { a.ed.commit() }
+}
+
+/// Enter in the hex field: takes the color and closes the window.
+pub fn App.finish_hex(mut a: App) {
+    let .Color(slot) = a.overlay else { return }
+    let .Some(rgb) = read_hex(a.hex_text.value) else {
+        a.say("Type a color such as #1971C2")
+        return
+    }
+    a.put_color(slot, rgb)
+    a.remember_color(slot, rgb)
+    a.overlay = .None
+    a.focus = .Some(.Board)
+}
+
+/// Remembers the color in use when the window closes.
+pub fn App.close_color(mut a: App, slot: ColorSlot) { if a.slot_color(slot) is .Some(c) { a.remember_color(slot, c) } }
+
+// The window ----------------------------------------------------------------
+
+priv const CELL: f32 = 22.0
+priv const COLOR_W: f32 = 13.0 * 22.0 + 12.0 * 2.0 + 26.0
+priv const COLOR_H: f32 = 294.0
+
+pub fn hex_id() -> ui.Id { ui.key("root").child("modal").child("frame").child("card").child("hex").child("field") }
+
+priv fn color_cell(s: Skin, mut v: ui.View<Msg>, ix: u64, rgb: u32, theme: Theme, on: bool, slot: ColorSlot) {
+    let style = v.style(ui.Style {
+        bg: .Some(Ink.themed(rgb, theme).color()), radius: 7.0, hover_border: .Some(s.text), pressed_opacity: .Some(0.75)
+        border_w: if on { 2.5 } else { 1.0 }, border: .Some(if on { s.accent } else { s.text.with_alpha(0.16) })
+    })
+    v.col_ix(ix, ui.Box { style, ..ui.Box.fixed(CELL, CELL) }) { v =>
+        v.on_click(.Do(.Set(slot.edit(rgb))))
+        v.describe_label(hex_name(rgb))
+    }
+}
+
+pub fn draw_colors(a: App, s: Skin, mut v: ui.View<Msg>, slot: ColorSlot) {
+    let now = a.slot_color(slot)
+    let theme = a.ed.prefs.theme
+    let inset = if a.w < 1120.0 || !shows_inspector(a) { EDGE } else { EDGE + PANEL_W + 10.0 }
+    let x = if a.panel_left { inset } else { a.w - inset - COLOR_W }
+    let y = std.f32.max(std.f32.min(s.top() + 60.0, a.h - COLOR_H - 8.0), 8.0)
+    over_board(mut v, ui.Color.clear(), ui.Box { style: corner(mut v, x, y), ..ui.Box.fill() }, .Do(.Dismiss)) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 12.0, true), gap: 9.0, w: .Fixed { pt: COLOR_W }, h: .Hug }) { v =>
+            let font = ui.Font.sized(12.0, s.faces.medium)
+            v.row("title", ui.Box { align: .Center, w: .Fill, h: .Fixed { pt: 28.0 } }) { v =>
+                words(mut v, "label", if slot is .Stroke { "Stroke color" } else { "Fill color" }, 14.0, s.faces.semibold, s.text)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                s.icon_button(mut v, "close", "Close", .Close, 28.0, 28.0, .Idle, .Dismiss)
+            }
+            v.col("grid", ui.Box { gap: 2.0, ..ui.Box.hug() }) { v =>
+                for row in 0..5 {
+                    v.row_ix(row, ui.Box { gap: 2.0, ..ui.Box.hug() }) { v => for col in 0..13 { color_cell(s, mut v, col, SHADES[col][row], theme, now == .Some(SHADES[col][row]), slot) } }
+                }
+            }
+            let well = v.style(ui.Style { bg: .Some(s.field), border: .Some(s.line), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
+            v.row("hex", ui.Box { style: well, gap: 8.0, align: .Center, w: .Fill, h: .Fixed { pt: 34.0 } }) { v =>
+                let typed = read_hex(a.hex_text.value)
+                let seen = if typed.is_some() { typed } else { now }
+                let face = v.style(ui.Style { bg: .Some(match seen { .Some(c) => Ink.themed(c, theme).color(), .None => s.panel }), radius: 4.0, border_w: 1.0, border: .Some(s.line) })
+                v.rect("seen", ui.Box { style: face, ..ui.Box.fixed(18.0, 18.0) })
+                let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if a.hex_text.value.is_empty() { s.muted } else { s.text }), font: ui.Font.sized(13.0, s.faces.code) })
+                v.text_field("field", "#RRGGBB", a.hex_text, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: clear }, |move c: ui.FieldChange| -> Msg { .Hex(c) })
+                v.on_key(.Enter, ui.Mods {}, .HexDone)
+                v.on_key(.Escape, ui.Mods {}, .Do(.Dismiss))
+            }
+            v.text_box("recent-title", "Recent colors", .Fill, line_box(11.5), v.style(ui.Style { font, color: .Some(s.muted) }))
+            v.row("recent", ui.Box { gap: 2.0, align: .Center, w: .Fill, h: .Fixed { pt: CELL } }) { v =>
+                if a.recent_colors.is_empty() { words(mut v, "none", "Colors you mix yourself appear here", 12.0, s.faces.normal, s.muted) }
+                for i in 0..a.recent_colors.len() { color_cell(s, mut v, i, a.recent_colors[i], theme, now == .Some(a.recent_colors[i]), slot) }
+            }
+        }
+    }
+}

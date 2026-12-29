@@ -1,0 +1,58 @@
+/// Quick starts and guidance on the board.
+namespace blood_draw
+
+priv fn quick_action(s: Skin, mut v: ui.View<Msg>, key: str, name: str, icon: Icon, action: Action, hint: str) {
+    let style = v.style(ui.Style {
+        bg: .Some(s.panel), border: .Some(s.line), border_w: 1.0
+        radius: 13.0, squircle: true, pad: ui.Insets.xy(10.0, 0.0)
+        hover_border: .Some(s.accent), hover_bg: .Some(s.hover), pressed_bg: .Some(s.active)
+        shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: if s.dark { 0.28 } else { 0.09 }
+    })
+    v.row(key, ui.Box { style, gap: 7.0, align: .Center, w: .Hug, h: .Fixed { pt: 48.0 } }) { v =>
+        v.on_click(.Do(action))
+        v.describe_label(with_hint(name, action, s.mac))
+        draw_icon(mut v, icon, s.text, 20.0)
+        words(mut v, "name", name, 13.0, s.faces.medium, s.text)
+        key_cap(s, mut v, "key", hint)
+    }
+}
+
+priv fn draw_welcome(s: Skin, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { pad: ui.Insets { top: s.top() + 46.0, bottom: DOCK_H + EDGE } })
+    v.col("welcome", ui.Box { style: frame, justify: .Center, gap: 8.0, ..ui.Box.fill().with_align(.Center) }) { v =>
+        v.canvas_static("art", ui.Size { w: 376.0, h: 142.0 }) { mut c => welcome_art(mut c, s) }
+        words(mut v, "title", "Blood Draw", 46.0, s.faces.semibold, s.text)
+        words(mut v, "lead", "Choose a tool below or jump right in.", 16.0, s.faces.normal, s.muted)
+        v.spacer("space", .Fixed { pt: 1.0 }, .Fixed { pt: 10.0 })
+        v.row("start", ui.Box { gap: 10.0, ..ui.Box.hug() }) { v =>
+            quick_action(s, mut v, "draw", "Sketch", .Tool(.Freedraw), .Use(.Freedraw), "P")
+            quick_action(s, mut v, "note", "Add note", .Tool(.StickyNote), .Use(.StickyNote), "N")
+            quick_action(s, mut v, "open", "Open file", .Folder, .OpenFile, hint_of(.OpenFile, s.mac))
+        }
+    }
+}
+
+/// Keep guidance transient and out of the way of the pointer during a drag.
+priv fn draw_guidance(a: App, s: Skin, mut v: ui.View<Msg>) {
+    if !a.toast.is_empty() || !(a.overlay is .None) || a.tip.is_some() || a.edit.is_some() || !(a.gesture is .None | .Path { .. }) { return }
+    let hint = if a.gesture is .Path { .. } { "Click to add a bend   ·   Enter to finish" } else {
+        match a.ed.tool {
+            .Arrow | .Line => "Drag a line or click to place bends"
+            .Text => "Click to type or click a shape to label it"
+            .StickyNote => "Click to place a note"
+            .Freedraw => "Drag to sketch"
+            .Hand => "Drag to pan"
+            .Eraser => "Drag over objects to erase"
+            .Frame => "Drag around objects to frame them"
+            .Rectangle | .Diamond | .Ellipse => "Drag to draw   ·   Hold Shift for equal sides"
+            .Select | .Image => ""
+        }
+    }
+    if hint.is_empty() { return }
+    let style = v.style(ui.Style { bg: .Some(s.panel), border: .Some(s.line), border_w: 1.0, radius: 15.0, pad: ui.Insets.xy(13.0, 0.0) })
+    v.col("guide", ui.Box { style: corner(mut v, 0.0, a.dock_y() - 42.0), ..ui.Box.fill().with_align(.Center) }) { v =>
+        v.row("pill", ui.Box { style, align: .Center, w: .Hug, h: .Fixed { pt: 30.0 } }) { v =>
+            words(mut v, "hint", hint, 12.0, s.faces.medium, s.text)
+        }
+    }
+}

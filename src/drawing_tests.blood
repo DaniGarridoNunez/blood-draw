@@ -1,0 +1,539 @@
+/// Tests for drawing: lines with many bends, labels on lines, locked elements, tool keys, own
+/// colors, copied styles, and what the board shows while the pointer works.
+namespace blood_draw
+
+priv fn blocks(count: u64) -> App {
+    let a = App { w: 1440.0, h: 900.0 }
+    a.ed.begin()
+    for i in 0..count {
+        let x = 300.0 + 170.0 * i.to_f32() + (if i == 1 { 30.0 } else { 0.0 })
+        let _ = a.ed.doc.add(Element { kind: .Rectangle, x, y: 200.0 + 25.0 * i.to_f32(), w: 100.0, h: 80.0, look: Look { fill_color: .Some(0xA5D8FF) } })
+    }
+    a.ed.commit()
+    a.mark_saved()
+    a.replan()
+    a
+}
+
+/// A window that shows `a`.
+priv fn show_app(move a: App) -> Rig {
+    let r = Rig.open(Options {})
+    r.app = a
+    r.app.replan()
+    r.redraw()
+    r
+}
+
+test "the number keys pick the tools and Shift with 1 or 2 zooms" {
+    let r = Rig.open(Options { demo: true })
+    let want = [Tool.Select, .Rectangle, .Diamond, .Ellipse, .Arrow, .Line, .Freedraw, .Text, .Image, .Eraser]
+    for i in 0..10 {
+        r.app.act(.Use(.Hand))
+        r.app.requests.clear()
+        r.redraw()
+        r.key(letter("1234567890".byte(i)).key, ui.Mods {})
+        if want[i] is .Image { assert r.app.requests == [Request.Ask(.InsertImage)] } else { assert r.app.ed.tool == want[i] }
+        r.key(.Escape, ui.Mods {})
+    }
+    r.key(letter('v').key, ui.Mods {})
+    r.app.ed.cam = Camera { x: 9000.0, y: 9000.0, zoom: 3.0 }
+    r.redraw()
+    r.key(letter('!').key, ui.Mods { shift: true })
+    let all = r.app.ed.cam
+    assert all.zoom <= 1.0 && all.x < 5000.0
+    r.app.ed.select_only(r.app.ed.doc.elements[0].id)
+    r.redraw()
+    r.key(letter('1').key, ui.Mods { shift: true })
+    // Shift+1 now fits the entire scene in the space beside the inspector.
+    let beside = r.app.ed.cam
+    let .Some(extent) = r.app.ed.doc.extent(Set.new()) else { assert false; return }
+    let full = beside.bounds_to_screen(extent)
+    assert full.x > 0.0 && full.right() < r.app.w - EDGE - PANEL_W
+    r.key(letter('2').key, ui.Mods { shift: true })
+    assert r.app.ed.cam != beside
+    let selected = r.app.ed.cam.bounds_to_screen(r.app.ed.doc.elements[0].outer_bounds())
+    assert (selected.center().x - (r.app.w - EDGE - PANEL_W) / 2.0).abs() < 0.1
+}
+
+test "every switch says what it did" {
+    let r = Rig.open(Options {})
+    let cases: Vec<(u8, ui.Mods, str, str)> = [
+        ('g', ui.Mods {}, "Grid off", "Grid on")
+        ('q', ui.Mods {}, "Tool lock on", "Tool lock off")
+        ('z', ui.Mods { opt: true }, "Zen mode on. Press Alt+Z to leave", "Zen mode off")
+    ]
+    for (key, mods, on, off) in cases {
+        r.app.mac = false
+        r.key(letter(key).key, mods)
+        assert r.app.toast == on
+        r.key(letter(key).key, mods)
+        assert r.app.toast == off
+    }
+    r.app.act(.ToggleSnap)
+    assert r.app.toast == "Snap to grid on"
+    r.app.act(.ToggleGuides)
+    assert r.app.toast == "Smart guides off"
+}
+
+test "press by press draws an arrow with many bends and a double-click ends it" {
+    let r = Rig.open(Options {})
+    r.key(letter('5').key, ui.Mods {})
+    r.press(pt(400.0, 300.0))
+    assert r.app.gesture is .Path { .. }
+    r.press(pt(500.0, 200.0))
+    r.press(pt(600.0, 300.0))
+    r.input(.Move { x: 700.0, y: 200.0 })
+    // The loose end follows the pointer.
+    assert r.app.ed.doc.elements[0].points.len() == 4
+    r.press(pt(700.0, 200.0))
+    r.press(pt(700.0, 200.0))
+    assert r.app.gesture is .None
+    let e = r.app.ed.doc.elements[0].clone()
+    assert e.world_points() == [pt(400.0, 300.0), pt(500.0, 200.0), pt(600.0, 300.0), pt(700.0, 200.0)]
+    assert r.app.ed.tool is .Select && r.app.ed.selection.contains(e.id)
+    assert r.app.ed.history.undo.len() == 1
+    // A drag still draws a plain arrow of two points.
+    r.key(letter('a').key, ui.Mods {})
+    r.drag(pt(400.0, 500.0), pt(600.0, 560.0))
+    assert r.app.ed.doc.elements[1].points.len() == 2 && r.app.gesture is .None
+}
+
+test "Enter and Escape end a line, and one point alone leaves nothing" {
+    for key in [ui.KeyIn.Enter, .Escape] {
+        let r = Rig.open(Options {})
+        r.key(letter('6').key, ui.Mods {})
+        r.press(pt(400.0, 300.0))
+        r.press(pt(500.0, 200.0))
+        r.press(pt(600.0, 300.0))
+        r.input(.Move { x: 650.0, y: 340.0 })
+        r.key(key, ui.Mods {})
+        assert r.app.gesture is .None && r.app.edit.is_none()
+        assert r.app.ed.doc.elements[0].world_points() == [pt(400.0, 300.0), pt(500.0, 200.0), pt(600.0, 300.0)]
+        r.key(letter('6').key, ui.Mods {})
+        r.press(pt(900.0, 300.0))
+        r.key(key, ui.Mods {})
+        assert r.app.ed.doc.elements.len() == 1
+    }
+}
+
+test "a line that comes back to its start is closed and takes a fill" {
+    let r = Rig.open(Options {})
+    r.app.ed.look = Look { fill_color: .Some(0xFFC9C9), fill_style: .Solid }
+    r.key(letter('6').key, ui.Mods {})
+    for p in [pt(400.0, 300.0), pt(600.0, 300.0), pt(500.0, 450.0), pt(402.0, 303.0)] { r.press(p) }
+    assert r.app.gesture is .None
+    let e = r.app.ed.doc.elements[0]
+    assert e.points.len() == 4 && e.is_loop() && e.is_filled()
+    assert e.hit(pt(500.0, 350.0), 1.0)
+}
+
+test "each piece of a line has a bend handle that needs a real drag" {
+    let r = Rig.open(Options {})
+    r.app.ed.look.edges = .Sharp
+    r.key(letter('6').key, ui.Mods {})
+    for p in [pt(400.0, 300.0), pt(600.0, 300.0), pt(600.0, 500.0)] { r.press(p) }
+    r.key(.Enter, ui.Mods {})
+    let e = r.app.ed.doc.elements[0].clone()
+    assert e.bend_handles(1.0) == [(0u64, pt(500.0, 300.0)), (1u64, pt(600.0, 400.0))]
+    // A press that shakes by two points changes nothing.
+    r.drag(pt(500.0, 300.0), pt(502.0, 301.0))
+    assert r.app.ed.doc.elements[0].points.len() == 3
+    assert r.app.ed.history.undo.len() == 1
+    r.drag(pt(600.0, 400.0), pt(700.0, 400.0))
+    assert r.app.ed.doc.elements[0].world_points() == [pt(400.0, 300.0), pt(600.0, 300.0), pt(700.0, 400.0), pt(600.0, 500.0)]
+}
+
+test "a double-click on an arrow writes a label and the line leaves room for it" {
+    let r = Rig.open(Options {})
+    r.key(letter('a').key, ui.Mods {})
+    r.drag(pt(400.0, 300.0), pt(800.0, 300.0))
+    r.press(pt(560.0, 300.0))
+    r.press(pt(560.0, 300.0))
+    assert r.app.edit.is_some()
+    r.text("calls")
+    r.key(.Escape, ui.Mods {})
+    let e = r.app.ed.doc.elements[0].clone()
+    assert e.text == "calls"
+    let .Some(gap) = e.label_gap() else { assert false; return }
+    assert (gap.center().x - 600.0).abs() < 1.0 && (gap.center().y - 300.0).abs() < 1.0
+    // No stroke of the shaft goes through the label.
+    for s in e.sketch().outline { for k in 0..=10 { assert !gap.inflate(-2.0).contains(s.at(k.to_f32() / 10.0)) } }
+    assert !e.sketch().outline.is_empty()
+    // The label is on the arrow and moves with it.
+    r.drag(pt(450.0, 300.0), pt(450.0, 400.0))
+    assert (r.app.ed.doc.elements[0].path_middle().y - 400.0).abs() < 1.0
+    assert r.app.ed.doc.elements.len() == 1
+}
+
+test "moving a shape moves its own arrows and no others" {
+    let a = blocks(2)
+    let own = Element { kind: .Arrow, start_binding: .Some(a.ed.doc.elements[0].id) }
+    own.set_world_points([pt(350.0, 285.0), pt(360.0, 600.0)])
+    let _ = a.ed.doc.add(own)
+    // It ends on the other shape but a little off the place the app would choose.
+    let other = Element { kind: .Arrow, end_binding: .Some(a.ed.doc.elements[1].id) }
+    other.set_world_points([pt(900.0, 700.0), pt(560.0, 311.0)])
+    let _ = a.ed.doc.add(other)
+    let kept = a.ed.doc.elements[3].clone()
+    let r = show_app(a)
+    r.drag(pt(350.0, 240.0), pt(250.0, 240.0))
+    assert r.app.ed.doc.elements[0].x == 200.0
+    assert r.app.ed.doc.elements[2].world_points()[0].x < 300.0
+    assert r.app.ed.doc.elements[2].world_points()[1] == pt(360.0, 600.0)
+    assert r.app.ed.doc.elements[3] == kept
+}
+
+test "locked elements stay when the selection is deleted, cut, aligned, moved or resized" {
+    for action in [Action.Delete, .Cut, .Align(.Left), .Distribute(.Horizontal), .Nudge { dx: 5.0, dy: 0.0 }, .Set(.Stroke(0xE03131)), .PasteStyle, .Order(.Front)] {
+        let a = blocks(3)
+        a.ed.doc.elements[1].locked = true
+        for e in a.ed.doc.elements { let _ = a.ed.selection.insert(e.id) }
+        let kept = a.ed.doc.elements[1].clone()
+        a.style = .Some(Look { stroke_color: 0x2F9E44, stroke_width: .Bold })
+        a.act(action)
+        let .Some(i) = a.ed.doc.index_of(kept.id) else { assert false; return }
+        assert a.ed.doc.elements[i] == kept
+        if action is .Delete | .Cut { assert a.ed.doc.elements.len() == 1 }
+        if action is .Cut { assert a.ed.clipboard.len() == 2 }
+    }
+    let a = blocks(2)
+    a.ed.doc.elements[1].locked = true
+    for e in a.ed.doc.elements { let _ = a.ed.selection.insert(e.id) }
+    a.ed.prefs.smart_guides = false
+    let kept = a.ed.doc.elements[1].clone()
+    let r = show_app(a)
+    r.drag(pt(350.0, 240.0), pt(350.0, 340.0))
+    assert r.app.ed.doc.elements[0].y == 300.0
+    assert r.app.ed.doc.elements[1] == kept
+    let .Some(f) = r.app.ed.selection_frame() else { assert false; return }
+    r.drag(f.at(.SE), f.at(.SE).add(pt(60.0, 60.0)))
+    assert r.app.ed.doc.elements[0].w > 100.0
+    assert r.app.ed.doc.elements[1] == kept
+}
+
+test "a selection of locked elements refuses to go and the menu shows Delete dimmed" {
+    let a = blocks(1)
+    a.ed.doc.elements[0].locked = true
+    let _ = a.ed.selection.insert(a.ed.doc.elements[0].id)
+    let r = show_app(a)
+    for action in [Action.Delete, .Cut, .Align(.Left), .Nudge { dx: 1.0, dy: 0.0 }] {
+        r.app.act(action)
+        assert r.app.ed.doc.elements.len() == 1 && r.app.ed.doc.elements[0].x == 300.0
+        assert r.app.toast.starts_with("Locked elements stay")
+        assert r.app.ed.clipboard.is_empty()
+    }
+    let undo = r.app.ed.history.undo.len()
+    r.app.overlay = .Context { x: 700.0, y: 300.0 }
+    r.redraw()
+    r.click("modal/frame/card/delete")
+    assert r.app.ed.doc.elements.len() == 1 && r.app.ed.history.undo.len() == undo
+}
+
+test "the overview keeps its scale while it is dragged" {
+    let r = Rig.open(Options { demo: true })
+    r.app.handle(.Do(.ToggleMinimap))
+    r.redraw()
+    let .Some(map) = r.scene.rect_of(ui.key("root").child("minimap").child("card").child("map")) else { assert false; return }
+    let held = r.app.minimap.cam
+    let window = r.app.minimap.window
+    let start = pt(map.x + window.center().x, map.y + window.center().y)
+    let from = r.app.ed.cam
+    r.input(.Move { x: start.x, y: start.y })
+    r.input(.Down { x: start.x, y: start.y })
+    // A press on the window alone does not move the board.
+    assert (r.app.ed.cam.x - from.x).abs() < 0.5
+    let steps: Vec<f32> = []
+    let last = r.app.ed.cam.x
+    for i in 1..=4 {
+        r.input(.Move { x: start.x - 10.0 * i.to_f32(), y: start.y })
+        assert r.app.minimap.cam == held
+        steps.push(last - r.app.ed.cam.x)
+        last = r.app.ed.cam.x
+    }
+    // Every ten points move the board equally far, although the drawing and the window drift apart.
+    let want = 10.0 / held.zoom
+    for s in steps { assert (s - want).abs() < 0.02 * want }
+    r.input(.Up { x: start.x - 40.0, y: start.y })
+    assert r.app.map_drag.is_none()
+}
+
+test "a color of one's own is typed as hex and kept in the recent ones" {
+    let r = show_app(blocks(1))
+    r.press(pt(350.0, 240.0))
+    r.click("inspector/card/body/stroke/row/swatches/custom")
+    assert r.app.overlay is .Color(.Stroke)
+    assert r.app.hex_text.value == "#1E1E1E"
+    // The old value is selected, so typing replaces it.
+    r.text("#12AB")
+    assert r.app.hex_text.value == "#12AB"
+    assert r.app.ed.doc.elements[0].look.stroke_color == 0x1E1E1E
+    r.text("9F")
+    assert r.app.ed.doc.elements[0].look.stroke_color == 0x12AB9F
+    r.redraw()
+    r.key(.Enter, ui.Mods {})
+    assert r.app.overlay is .None
+    assert r.app.recent_colors == [0x12AB9Fu32]
+    // The next element and the other slot can use it again.
+    r.redraw()
+    r.click("inspector/card/body/fill/row/swatches/custom")
+    assert r.app.overlay is .Color(.Fill)
+    r.text("nonsense")
+    assert r.app.hex_text.value == "nonsense"
+    r.app.handle(.HexDone)
+    assert r.app.overlay is .Color(.Fill) && r.app.toast.starts_with("Type a color")
+    r.app.act(.Set(.Fill(.Some(0x12AB9F))))
+    assert r.app.overlay is .Color(.Fill)
+    r.app.act(.Dismiss)
+    assert r.app.ed.doc.elements[0].look.fill_color == .Some(0x12AB9F)
+    assert r.app.ed.history.undo.len() == 3
+    assert read_hex("abc") == .Some(0xAABBCC) && read_hex("#12345") == .None && hex_name(0x12AB9F) == "#12AB9F"
+}
+
+test "only so many recent colors are kept, the newest first" {
+    let a = App {}
+    for i in 0..15u32 { a.remember_color(.Stroke, 0x111100 + i) }
+    assert a.recent_colors.len() == RECENT_MAX && a.recent_colors[0] == 0x11110E
+    a.remember_color(.Stroke, 0x11110A)
+    assert a.recent_colors.len() == RECENT_MAX && a.recent_colors[0] == 0x11110A
+    // One with a swatch of its own is not repeated.
+    a.remember_color(.Stroke, STROKE_SWATCHES[1])
+    assert a.recent_colors[0] == 0x11110A
+}
+
+test "a note shows its yellow as the chosen fill and no stroke width" {
+    let a = App { w: 1440.0, h: 900.0 }
+    let _ = a.ed.doc.add(Element { kind: .StickyNote, x: 500.0, y: 300.0, w: 180.0, h: 180.0 })
+    let r = show_app(a)
+    r.press(pt(590.0, 390.0))
+    assert r.app.shown_fill() == .Some(STICKY_FILL)
+    assert FILL_SWATCHES.any({ c => c == STICKY_FILL })
+    let body = ui.key("root").child("inspector").child("card").child("body")
+    assert r.scene.rect_of(body.child("fill")).is_some()
+    assert r.scene.rect_of(body.child("width-only")).is_none() && r.scene.rect_of(body.child("fill-width")).is_none()
+    r.app.act(.Use(.Text))
+    r.redraw()
+    assert r.scene.rect_of(body.child("width-only")).is_none()
+    r.app.act(.Use(.Line))
+    r.redraw()
+    assert r.scene.rect_of(body.child("width-only")).is_some()
+}
+
+test "Distribute makes equal gaps and needs three elements" {
+    let r = show_app(blocks(3))
+    r.app.act(.SelectAll)
+    r.redraw()
+    r.click("inspector/card/body/distribute/row/across")
+    let e = r.app.ed.doc.elements.clone()
+    let left = e[1].x - e[0].x - e[0].w
+    let right = e[2].x - e[1].x - e[1].w
+    assert (left - right).abs() < 0.01
+    assert e[0].x == 300.0 && e[2].x == 640.0
+    let two = show_app(blocks(2))
+    two.app.act(.SelectAll)
+    two.redraw()
+    assert two.scene.rect_of(ui.key("root").child("inspector").child("card").child("body").child("distribute")).is_none()
+    two.app.act(.Distribute(.Vertical))
+    assert two.app.toast.starts_with("Select three")
+}
+
+test "a style is copied from one element to others with the keys" {
+    let r = show_app(blocks(2))
+    r.app.ed.doc.elements[0].look = Look { stroke_color: 0xE03131, fill_color: .Some(0xB2F2BB), stroke_width: .Bold, roughness: .Cartoonist, opacity: 0.5 }
+    let keys = ui.Mods { cmd: true, opt: true }
+    r.press(pt(350.0, 240.0))
+    r.key(letter('c').key, keys)
+    assert r.app.toast == "Style copied"
+    r.press(pt(550.0, 265.0))
+    r.key(letter('v').key, keys)
+    assert r.app.ed.doc.elements[1].look == r.app.ed.doc.elements[0].look
+    assert r.app.ed.doc.elements[1].bounds() != r.app.ed.doc.elements[0].bounds()
+    r.app.act(.Undo)
+    assert r.app.ed.doc.elements[1].look.stroke_width is .Medium
+}
+
+test "the size or the angle is shown while an element is made, resized and turned" {
+    let r = Rig.open(Options {})
+    r.key(letter('r').key, ui.Mods {})
+    r.input(.Move { x: 500.0, y: 300.0 })
+    r.input(.Down { x: 500.0, y: 300.0 })
+    r.input(.Move { x: 740.0, y: 420.0 })
+    assert r.app.measure() == .Some("240 × 120")
+    let pill = ui.key("root").child("measure").child("box")
+    let .Some(at) = r.scene.rect_of(pill) else { assert false; return }
+    assert at.x > 740.0 && at.x < 780.0 && at.y > 420.0
+    r.input(.Up { x: 740.0, y: 420.0 })
+    assert r.app.measure().is_none() && r.scene.rect_of(pill).is_none()
+    let .Some(f) = r.app.ed.selection_frame() else { assert false; return }
+    let corner = f.at(.SE)
+    r.input(.Move { x: corner.x, y: corner.y })
+    r.input(.Down { x: corner.x, y: corner.y })
+    r.input(.Move { x: corner.x + 60.0, y: corner.y + 30.0 })
+    assert r.app.measure() == .Some("300 × 150")
+    r.input(.Up { x: corner.x + 60.0, y: corner.y + 30.0 })
+    let .Some(g) = r.app.ed.selection_frame() else { assert false; return }
+    let (grip, c) = (g.at(.Rotate), pt(650.0, 375.0))
+    r.input(.Move { x: grip.x, y: grip.y })
+    r.input(.Down { x: grip.x, y: grip.y })
+    let to = grip.rotate(c, std.f32.HALF_PI / 2.0)
+    r.input(.Move { x: to.x, y: to.y })
+    assert r.app.measure() == .Some("45°")
+    r.input(.Up { x: to.x, y: to.y })
+}
+
+test "Find lights up what is behind a match and leaves the text alone" {
+    let r = Rig.open(Options { demo: true })
+    r.key(letter('f').key, ui.Mods { cmd: true })
+    r.text("postgres")
+    assert r.app.glow.len() == 1 && r.app.glow[0].strokes.len() == r.app.matches().len()
+    // No mark over the drawing covers an area.
+    for b in r.app.marks { for s in b.strokes { assert s.width <= 12.0 } }
+    r.key(.Escape, ui.Mods {})
+    assert r.app.glow.is_empty()
+}
+
+test "notes and light strokes can be read in both themes" {
+    // Relative brightness as WCAG counts it.
+    for rgb in STROKE_SWATCHES {
+        let i = Ink.themed(rgb, .Light)
+        assert (1.05 / (brightness(i) + 0.05)) >= 3.0
+    }
+    let card = brightness(Ink.note(STICKY_FILL, .Dark))
+    let text = brightness(Ink.themed(0x1E1E1E, .Dark))
+    assert (text + 0.05) / (card + 0.05) >= 4.5
+    let paper = brightness(Ink.rgb(background(.Dark, 0)))
+    assert (brightness(frame_title_ink(.Dark)) + 0.05) / (paper + 0.05) >= 7.0
+}
+
+priv fn brightness(i: Ink) -> f32 { 0.2126 * to_linear(i.r) + 0.7152 * to_linear(i.g) + 0.0722 * to_linear(i.b) }
+
+test "a small window can scroll the inspector and still use pinned actions" {
+    let r = Rig.open(Options { demo: true, w: 900.0, h: 600.0 })
+    r.app.mac = false
+    for e in r.app.ed.doc.elements { if e.kind is .Rectangle && !e.text.is_empty() { r.app.ed.select_only(e.id) } }
+    r.redraw()
+    // Both platforms need scrolling, and the Mac leaves more room above the card.
+    let whole = ui.key("root").child("inspector").child("card").child("body")
+    let .Some(linux) = r.scene.scroll_range_of(whole) else { assert false; return }
+    r.app.mac = true
+    r.redraw()
+    let body = ui.key("root").child("inspector").child("card").child("body")
+    let .Some(range) = r.scene.scroll_range_of(body) else { assert false; return }
+    assert range.most > linux.most && linux.most > 0.0
+    let cam = r.app.ed.cam
+    assert r.app.measure_scroll(r.scene)
+    assert r.app.panel_scroll.most == range.most && r.app.panel_scroll.at == 0.0
+    r.redraw()
+    assert r.scene.rect_of(ui.key("root").child("scroll-marks")).is_some() || r.scene.rect_of(ui.key("root").child("inspector").child("scroll-marks")).is_some()
+    let .Some(at) = r.scene.rect_of(body) else { assert false; return }
+    r.input(.Wheel { x: at.x + 50.0, y: at.y + 50.0, dy: 2000.0 })
+    for i in 1..=40 { r.input(.Tick { now_ns: i * 16666667 }) }
+    assert r.scene.scroll_of(body) == range.most
+    r.redraw()
+    let .Some(last) = r.scene.rect_of(body.child("order").child("layers").child("row").child("front")) else { assert false; return }
+    assert last.y + last.h <= at.y + at.h + 1.0 && last.y > at.y
+    assert at.y + at.h <= 600.0
+    r.click("inspector/card/actions/delete")
+    assert r.app.ed.doc.elements.len() == demo_doc().elements.len() - 1
+    assert r.app.ed.cam == cam
+}
+
+test "the menu scrolls below the supported window height" {
+    let r = Rig.open(Options { w: 900.0, h: 430.0 })
+    r.app.mac = true
+    let cam = r.app.ed.cam
+    r.redraw()
+    r.click("document/card/menu")
+    let menu = ui.key("root").child("modal").child("frame").child("card").child("body")
+    let .Some(m) = r.scene.scroll_range_of(menu) else { assert false; return }
+    assert m.most > 0.0
+    let .Some(box) = r.scene.rect_of(menu) else { assert false; return }
+    r.input(.Wheel { x: box.x + 50.0, y: box.y + 50.0, dy: 2000.0 })
+    for i in 50..=90 { r.input(.Tick { now_ns: i * 16666667 }) }
+    assert r.scene.scroll_of(menu) == m.most
+    assert r.app.ed.cam == cam
+}
+
+test "a style or an order changes the free elements and not the locked one between them" {
+    let a = blocks(3)
+    a.ed.doc.elements[1].locked = true
+    let ids = [e.id for e in a.ed.doc.elements]
+    let kept = a.ed.doc.elements[1].clone()
+    for e in a.ed.doc.elements { let _ = a.ed.selection.insert(e.id) }
+    a.act(.Set(.Stroke(0xE03131)))
+    assert a.ed.doc.elements[0].look.stroke_color == 0xE03131 && a.ed.doc.elements[2].look.stroke_color == 0xE03131
+    a.style = .Some(Look { stroke_color: 0x2F9E44 })
+    a.act(.PasteStyle)
+    assert a.ed.doc.elements[0].look.stroke_color == 0x2F9E44 && a.ed.doc.elements[2].look.stroke_color == 0x2F9E44
+    assert a.ed.doc.elements[1] == kept
+    a.act(.Order(.Front))
+    assert [e.id for e in a.ed.doc.elements] == [ids[1], ids[0], ids[2]]
+    a.act(.Order(.Back))
+    assert [e.id for e in a.ed.doc.elements] == [ids[0], ids[2], ids[1]]
+}
+
+test "locked elements alone refuse a style, an order and typing, and the next shape takes the color" {
+    let a = blocks(2)
+    a.ed.doc.elements[0].locked = true
+    let _ = a.ed.selection.insert(a.ed.doc.elements[0].id)
+    a.style = .Some(Look { stroke_color: 0x2F9E44 })
+    let kept = [e.clone() for e in a.ed.doc.elements]
+    let undo = a.ed.history.undo.len()
+    for action in [Action.Order(.Front), .PasteStyle, .EditText, .Set(.Stroke(0xE03131))] {
+        a.toast = ""
+        a.act(action)
+        assert a.toast.starts_with("Locked elements stay")
+        assert a.ed.doc.elements == kept && a.edit.is_none()
+    }
+    assert a.ed.history.undo.len() == undo
+    assert a.ed.look.stroke_color == 0xE03131
+}
+
+/// Where the head at the end of `e` points: from between its two strokes to the tip.
+priv fn head_way(e: Element) -> Pt {
+    let heads = e.sketch().heads
+    heads[0].b.sub(heads[0].a.lerp(heads[1].a, 0.5)).unit()
+}
+
+test "the arrow head keeps its direction after a press, until the pointer moves on" {
+    for edges in [Edges.Sharp, .Round] {
+        let r = Rig.open(Options {})
+        r.app.ed.look = Look { edges, roughness: .Architect, end_head: .Arrow }
+        r.key(letter('5').key, ui.Mods {})
+        r.press(pt(700.0, 300.0))
+        r.press(pt(500.0, 300.0))
+        // The new loose end lies on the point that was just pressed.
+        let e = r.app.ed.doc.elements[0].clone()
+        assert e.points.len() == 3 && e.points[1] == e.points[2]
+        assert head_way(e).dist(pt(-1.0, 0.0)) < 0.01
+        // The line does not run past that point either.
+        for p in e.outline() { assert p.x >= 499.9 }
+        r.press(pt(500.0, 500.0))
+        assert r.app.ed.doc.elements[0].points.len() == 4
+        assert head_way(r.app.ed.doc.elements[0]).y > 0.8
+        r.input(.Move { x: 700.0, y: 500.0 })
+        assert head_way(r.app.ed.doc.elements[0]).x > 0.8
+    }
+}
+
+test "the color window opens with the whole value selected" {
+    let r = show_app(blocks(1))
+    r.press(pt(350.0, 240.0))
+    r.click("inspector/card/body/stroke/row/swatches/custom")
+    assert r.app.hex_text.selected() == "#1E1E1E"
+    r.text("#1971C2")
+    assert r.app.hex_text.value == "#1971C2"
+    assert r.app.ed.doc.elements[0].look.stroke_color == 0x1971C2
+    r.app.act(.Set(.Stroke(0xE03131)))
+    assert r.app.hex_text.selected() == "#E03131"
+}
+
+test "a gesture on a line without two points measures nothing" {
+    for points in [0u64, 1] {
+        let a = App { w: 1440.0, h: 900.0 }
+        let e = Element { kind: .Arrow }
+        for _ in 0..points { e.points.push(Pt {}) }
+        let id = a.ed.doc.add(e)
+        a.gesture = .Path { id }
+        assert a.measure().is_none()
+    }
+}

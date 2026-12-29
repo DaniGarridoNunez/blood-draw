@@ -1,0 +1,177 @@
+/// Tests for the trackpad's pinch, for what is dropped on the window, and for the bridge that
+/// brings both from AppKit.
+namespace blood_draw
+
+priv const AT: Pt = Pt { x: 500.0, y: 400.0 }
+
+priv fn mac_app() -> App { App { w: 1440.0, h: 900.0, mac: true } }
+
+priv fn close_to(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+test "a pinch zooms in and out around the pointer and stops at the limits" {
+    let a = mac_app()
+    let under = a.world(AT)
+    a.handle(.Magnify { x: AT.x, y: AT.y, delta: 0.3 })
+    assert close_to(a.ed.cam.zoom, std.f32.exp(0.3))
+    assert a.world(AT).dist(under) < 0.01
+    a.handle(.Magnify { x: AT.x, y: AT.y, delta: -0.3 })
+    assert close_to(a.ed.cam.zoom, 1.0)
+    a.handle(.Magnify { x: AT.x, y: AT.y, delta: -0.3 })
+    assert close_to(a.ed.cam.zoom, std.f32.exp(-0.3))
+    assert a.world(AT).dist(under) < 0.01
+    for _ in 0..12 { a.handle(.Magnify { x: AT.x, y: AT.y, delta: -0.9 }) }
+    assert a.ed.cam.zoom == ZOOM_MIN
+    assert a.world(AT).dist(under) < 0.1
+    for _ in 0..20 { a.handle(.Magnify { x: AT.x, y: AT.y, delta: 0.9 }) }
+    assert a.ed.cam.zoom == ZOOM_MAX
+    // A window over the board keeps the board still.
+    a.overlay = .Shortcuts
+    a.handle(.Magnify { x: AT.x, y: AT.y, delta: -0.5 })
+    a.handle(.SmartZoom { x: AT.x, y: AT.y })
+    assert a.ed.cam.zoom == ZOOM_MAX
+}
+
+test "the wheel with Cmd, Ctrl or Alt zooms out as well as in" {
+    for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }, ui.Mods { opt: true }] {
+        let a = mac_app()
+        let under = a.world(AT)
+        // A trackpad sends many small steps.
+        for _ in 0..50 { a.handle(.Wheel { x: AT.x, y: AT.y, dx: 0.0, dy: 3.0, mods }) }
+        assert close_to(a.ed.cam.zoom, std.f32.exp(-0.6))
+        assert a.world(AT).dist(under) < 0.05
+        for _ in 0..50 { a.handle(.Wheel { x: AT.x, y: AT.y, dx: 0.0, dy: -3.0, mods }) }
+        assert close_to(a.ed.cam.zoom, 1.0)
+        for _ in 0..20 { a.handle(.Wheel { x: AT.x, y: AT.y, dx: 0.0, dy: 400.0, mods }) }
+        assert a.ed.cam.zoom == ZOOM_MIN
+    }
+}
+
+test "a double tap with two fingers goes to 100% and back to the whole drawing" {
+    let a = mac_app()
+    a.ed.doc = demo_doc()
+    a.ed.cam.zoom_to(3.0, AT)
+    let under = a.world(AT)
+    a.handle(.SmartZoom { x: AT.x, y: AT.y })
+    assert a.ed.cam.zoom == 1.0 && a.world(AT).dist(under) < 0.01
+    let whole = mac_app()
+    whole.ed.doc = demo_doc()
+    whole.act(.ZoomFit)
+    a.handle(.SmartZoom { x: AT.x, y: AT.y })
+    assert a.ed.cam == whole.ed.cam
+}
+
+test "dropped images land where they were dropped, several as one step" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        fill(dir)?
+        let a = mac_app()
+        a.ed.cam = Camera { x: -300.0, y: 120.0, zoom: 0.5 }
+        let place = a.world(AT)
+        a.handle(.DropFiles { paths: ["$dir/photo.png"], x: AT.x, y: AT.y })
+        settle(mut a)
+        assert a.ed.doc.elements.len() == 1 && a.ed.doc.elements[0].kind is .Image
+        assert a.ed.doc.elements[0].center().dist(place) < 0.01
+        assert a.toast.starts_with("Inserted photo.png")
+
+        // Files that are neither images nor drawings are left out, and so is a drawing among images.
+        let b = mac_app()
+        let there = b.world(AT)
+        b.handle(.DropFiles { paths: ["$dir/photo.png", "$dir/notes.txt", "$dir/plan.bdraw", "$dir/shots/deep.png"], x: AT.x, y: AT.y })
+        settle(mut b)
+        assert b.ed.doc.elements.len() == 2 && b.ed.selection.len() == 2
+        assert b.ed.doc.elements[0].center().dist(there) < 0.01
+        let step = b.ed.doc.elements[1].center().sub(there)
+        assert step.x > 5.0 && close_to(step.x, step.y)
+        b.act(.Undo)
+        assert b.ed.doc.elements.is_empty()
+    }
+}
+
+test "a dropped drawing opens at once, or after the question about unsaved changes" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        fill(dir)?
+        let clean = mac_app()
+        clean.handle(.DropFiles { paths: ["$dir/plan.bdraw"], x: AT.x, y: AT.y })
+        settle(mut clean)
+        assert clean.board_name == "plan.bdraw" && clean.ed.doc.elements.len() == demo_doc().elements.len()
+
+        for answer in [Action.GoWithoutSaving, Action.SaveAndGo, Action.Dismiss] {
+            let a = mac_app()
+            let _ = a.take_image("a.png", image.png_encode(quarters(16))?, false)
+            a.current_path = .Some("$dir/mine.bdraw")
+            a.board_name = "mine.bdraw"
+            a.handle(.DropFiles { paths: ["$dir/plan.bdraw"], x: AT.x, y: AT.y })
+            assert a.overlay is .Unsaved(.OpenDropped) && a.requests.is_empty()
+            // Another drop does not push the question aside.
+            a.handle(.DropFiles { paths: ["$dir/photo.png"], x: AT.x, y: AT.y })
+            assert a.overlay is .Unsaved(.OpenDropped) && a.requests.is_empty()
+            a.act(answer)
+            settle(mut a)
+            assert a.overlay is .None
+            assert a.board_name == (if answer is .Dismiss { "mine.bdraw" } else { "plan.bdraw" })
+            assert ((try std.sys.Fs.exists("$dir/mine.bdraw")).ok() ?? false) == (answer is .SaveAndGo)
+            if answer is .SaveAndGo { std.sys.Fs.remove("$dir/mine.bdraw")? }
+        }
+    }
+}
+
+test "a dropped picture without a file lands where it was dropped" {
+    let a = mac_app()
+    a.ed.cam = Camera { x: 40.0, y: -70.0, zoom: 2.0 }
+    a.overlay = .Menu
+    let place = a.world(AT)
+    a.handle(.DropPng { bytes: image.png_encode(quarters(32))?, x: AT.x, y: AT.y })
+    assert a.ed.doc.elements.len() == 1 && a.overlay is .None
+    assert a.ed.doc.elements[0].center().dist(place) < 0.01
+    assert a.assets.assets[0].name == "dropped.png"
+    a.handle(.DropPng { bytes: Vec.filled<u8>(12, 7u8), x: AT.x, y: AT.y })
+    assert a.failed && a.ed.doc.elements.len() == 1
+    let recovered = mac_app()
+    recovered.overlay = .Restore
+    recovered.handle(.DropPng { bytes: image.png_encode(quarters(32))?, x: AT.x, y: AT.y })
+    assert recovered.overlay is .Restore && recovered.ed.doc.elements.is_empty()
+}
+
+test "the drop zone shows only while something is over the window" {
+    let r = Rig.open(Options {})
+    let pill = ui.key("root").child("drop").child("middle").child("pill")
+    assert r.scene.rect_of(pill).is_none()
+    r.app.handle(.DropHover { active: true })
+    r.redraw()
+    assert r.scene.rect_of(pill).is_some()
+    // It takes no input.
+    r.click("bottom/zoom/out")
+    assert r.app.ed.cam.zoom == 0.75
+    r.app.handle(.DropHover { active: false })
+    r.redraw()
+    assert r.scene.rect_of(pill).is_none()
+}
+
+test "events of the bridge become messages" {
+    let .Some(.Magnify { x, y, delta }) = mac_message(MAC_MAGNIFY, 3.0, 4.0, -0.25, 0, []) else { assert false; return }
+    assert x == 3.0 && y == 4.0 && delta == -0.25
+    assert mac_message(MAC_SMART_ZOOM, 3.0, 4.0, 0.0, 0, []) is .Some(.SmartZoom { .. })
+    assert mac_message(MAC_HOVER, 0.0, 0.0, 1.0, 0, []) is .Some(.DropHover { active: true })
+    assert mac_message(MAC_HOVER, 0.0, 0.0, 0.0, 0, []) is .Some(.DropHover { active: false })
+    let names: Vec<u8> = [b for b in std.bytes.of_str("/a/b c.png\0/a/ü.jpg\0")]
+    let .Some(.DropFiles { paths, .. }) = mac_message(MAC_FILES, 1.0, 2.0, 0.0, names.len(), names) else { assert false; return }
+    assert paths == ["/a/b c.png", "/a/ü.jpg"]
+    let .Some(.Toast(text)) = mac_message(MAC_PNG, 1.0, 2.0, 0.0, 40 * 1024 * 1024, []) else { assert false; return }
+    assert text == "The dropped image is 40 MB. The limit is 32 MB"
+    assert mac_message(99, 0.0, 0.0, 0.0, 0, []).is_none()
+}
+
+test "without a window the bridge has nothing to give" {
+    provide { MacSys } {
+        assert !MacSys.attach(std.bytes.of_str("png"))
+        assert mac_messages().is_empty()
+        let none: Vec<u8> = Vec.filled<u8>(4, 0u8)
+        assert !MacSys.payload(mut none.view_of_mut())
+        MacSys.detach()
+    }
+}

@@ -1,0 +1,545 @@
+/// The menu, the context menu and the windows that open over the board.
+namespace blood_draw
+
+priv const ITEM_H: f32 = 32.0
+
+/// Covers the window and lays `body` out on top. A press outside or Escape sends `outside`.
+@inline
+priv fn over_board(mut v: ui.View<Msg>, scrim: ui.Color, frame: ui.Box, outside: Msg, body: |mut ui.View<Msg>| -> ()) {
+    v.stack("modal", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(scrim) }), ..ui.Box.fill() }) { v =>
+        v.rect("backdrop", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), ..ui.Box.fill() })
+        v.on_click(outside.clone())
+        v.on_right_click(outside.clone())
+        v.col("frame", frame) { v => body(mut v) }
+        // Keys declared outside do not get past this window.
+        v.key(.Escape, ui.Mods {}, outside.clone())
+    }
+}
+
+pub fn Skin.scrim(s: Skin) -> ui.Color { ui.Color.srgb(10u8, 10u8, 20u8, if s.dark { 0.55 } else { 0.28 }) }
+
+/// One line of a menu: an icon, a name and its keys.
+priv fn menu_item(s: Skin, mut v: ui.View<Msg>, key: str, icon: Option<Icon>, label: str, hint: str, state: ButtonState, action: Action) {
+    let ink = match state { .Active => s.accent, .Idle => s.text, .Off => s.muted.scale_alpha(0.55) }
+    let style = v.style(ui.Style { radius: 8.0, pressed_bg: .Some(s.active), bg: .Some(ui.Color.clear()), hover_bg: if state is .Off { .None } else { .Some(s.hover) }, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row(key, ui.Box { style, align: .Center, gap: 9.0, w: .Fill, h: .Fixed { pt: ITEM_H } }) { v =>
+        if !(state is .Off) { v.on_click(.Do(action)) }
+        if icon is .Some(i) { draw_icon(mut v, i, if state is .Idle { s.muted } else { ink }, 18.0) }
+        words(mut v, "name", label, 13.0, s.faces.normal, ink)
+        v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+        if !hint.is_empty() { words(mut v, "keys", hint, 11.5, s.faces.normal, s.muted) }
+    }
+}
+
+/// A menu line that shows whether a preference is on.
+priv fn menu_toggle(s: Skin, mut v: ui.View<Msg>, key: str, label: str, on: bool, action: Action) {
+    let style = v.style(ui.Style { radius: 8.0, pressed_bg: .Some(s.active), bg: .Some(ui.Color.clear()), hover_bg: .Some(s.hover), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row(key, ui.Box { style, align: .Center, gap: 9.0, w: .Fill, h: .Fixed { pt: ITEM_H } }) { v =>
+        v.on_click(.Do(action))
+        v.describe_switch(on)
+        words(mut v, "name", label, 13.0, s.faces.normal, s.text)
+        v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+        words(mut v, "keys", hint_of(action, s.mac), 11.5, s.faces.normal, s.muted)
+        v.stack("switch", ui.Box.fixed(30.0, 18.0)) { v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 30.0, 18.0), fill: if on { s.accent } else { s.muted.with_alpha(0.35) }, radius: 9.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(if on { 14.0 } else { 2.0 }, 2.0, 14.0, 14.0), fill: hex(0xFFFFFF), radius: 7.0 })
+        }
+    }
+}
+
+priv fn rule(s: Skin, mut v: ui.View<Msg>, key: str) {
+    v.col(key, ui.Box { justify: .Center, w: .Fill, h: .Fixed { pt: 11.0 } }) { v =>
+        v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(s.line) }), w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+/// The taller (document) column has ten commands, one divider and a heading.
+priv const MENU_H: f32 = 10.0 * ITEM_H + 11.0 + 34.0
+
+priv fn menu_title(s: Skin, mut v: ui.View<Msg>, label: str) {
+    v.row("heading", ui.Box { align: .Center, w: .Fill, h: .Fixed { pt: 34.0 }, pad: ui.Insets.xy(8.0, 0.0) }) { v =>
+        words(mut v, "name", label, 14.0, s.faces.semibold, s.text)
+    }
+}
+
+pub fn draw_menu(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let top = s.top() + 54.0
+    let room = std.f32.max(a.h - top - 24.0 - 16.0, 80.0)
+    let frame = ui.Box { style: corner(mut v, EDGE, top), ..ui.Box.fill() }
+    over_board(mut v, ui.Color.clear(), frame, .Do(.Dismiss)) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 7.0, true), w: .Fixed { pt: MENU_W }, h: .Hug }) { v =>
+            if MENU_H <= room { v.col("body", ui.Box { w: .Fill, h: .Hug }) { v => menu_body(a, s, mut v) } } else {
+                v.scroll("body", ui.Box { w: .Fill, h: .Fixed { pt: room } }) { v => menu_body(a, s, mut v) }
+            }
+        }
+    }
+    // Outside the frame, which would move the marks below the card.
+    if MENU_H > room { scroll_marks(s, mut v, "menu-marks", a.menu_scroll, ui.Rect.new(EDGE + 1.0, top + 7.0, MENU_W - 2.0, room)) }
+}
+
+priv fn menu_body(a: App, s: Skin, mut v: ui.View<Msg>) {
+    v.row("columns", ui.Box { gap: 8.0, w: .Fill, h: .Hug }) { v =>
+        v.col("document", ui.Box { w: .Fixed { pt: 246.0 }, h: .Hug }) { v =>
+            menu_title(s, mut v, "Document")
+            document_menu(a, s, mut v)
+        }
+        divider(s, mut v, "line", 1.0, MENU_H)
+        v.col("canvas", ui.Box { w: .Fill, h: .Hug }) { v =>
+            menu_title(s, mut v, "Canvas")
+            canvas_menu(a, s, mut v)
+        }
+    }
+}
+
+priv fn document_menu(a: App, s: Skin, mut v: ui.View<Msg>) {
+    menu_item(s, mut v, "new", .Some(.File), "New", hint_of(.New, s.mac), .Idle, .New)
+    menu_item(s, mut v, "open", .Some(.Folder), "Open", hint_of(.OpenFile, s.mac), .Idle, .OpenFile)
+    menu_item(s, mut v, "save", .Some(.Save), "Save", hint_of(.Save, s.mac), .Idle, .Save)
+    menu_item(s, mut v, "save-as", .Some(.Save), "Save as", hint_of(.SaveAs, s.mac), .Idle, .SaveAs)
+    menu_item(s, mut v, "insert", .Some(.Tool(.Image)), "Insert image", hint_of(.InsertImage, s.mac), .Idle, .InsertImage)
+    menu_item(s, mut v, "export", .Some(.Export), "Export", hint_of(.ExportPng, s.mac), .Idle, if a.export.format is .Png { .ExportPng } else { .ExportSvg })
+    rule(s, mut v, "rule-1")
+    menu_item(s, mut v, "palette", .Some(.Command), "Command palette", hint_of(.OpenPalette, s.mac), .Idle, .OpenPalette)
+    menu_item(s, mut v, "find", .Some(.Search), "Find on canvas", hint_of(.OpenFind, s.mac), .Idle, .OpenFind)
+    menu_item(s, mut v, "shortcuts", .Some(.Help), "Keyboard shortcuts", "?", .Idle, .OpenShortcuts)
+    menu_item(s, mut v, "reset", .Some(.Trash), "Reset canvas", "", .Idle, .AskReset)
+}
+
+priv fn canvas_menu(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let p = a.ed.prefs
+    menu_toggle(s, mut v, "grid", "Show grid", p.grid_visible, .ToggleGrid)
+    menu_toggle(s, mut v, "snap", "Snap to grid", p.snap_to_grid, .ToggleSnap)
+    menu_toggle(s, mut v, "guides", "Smart guides", p.smart_guides, .ToggleGuides)
+    menu_toggle(s, mut v, "map", "Minimap", p.minimap_visible, .ToggleMinimap)
+    menu_toggle(s, mut v, "zen", "Zen mode", p.zen_mode, .ToggleZen)
+    rule(s, mut v, "rule-3")
+    v.row("theme", ui.Box { align: .Center, w: .Fill, h: .Fixed { pt: 44.0 }, pad: ui.Insets.xy(8.0, 0.0) }) { v =>
+        words(mut v, "name", "Theme", 13.0, s.faces.normal, s.text)
+        v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+        let well = v.style(ui.Style { bg: .Some(s.field), radius: 9.0, pad: ui.Insets.all(2.0) })
+        v.row("choice", ui.Box { style: well, gap: 2.0, ..ui.Box.hug() }) { v =>
+            s.icon_button(mut v, "light", "Light theme", .Sun, 38.0, 28.0, if s.dark { .Idle } else { .Active }, .UseTheme(.Light))
+            s.icon_button(mut v, "dark", "Dark theme", .Moon, 38.0, 28.0, if s.dark { .Active } else { .Idle }, .UseTheme(.Dark))
+        }
+    }
+    rule(s, mut v, "rule-4")
+    v.col("background", ui.Box { gap: 6.0, w: .Fill, h: .Fixed { pt: 56.0 }, pad: ui.Insets.xy(8.0, 0.0) }) { v =>
+        words(mut v, "name", "Canvas background", 11.0, s.faces.medium, s.muted)
+        v.row("choices", ui.Box { gap: 7.0, ..ui.Box.hug() }) { v =>
+            for i in 0..5 {
+                let on = p.bg.index(p.theme) == i
+                let style = v.style(ui.Style { bg: .Some(hex(background(p.theme, i))), radius: 7.0, border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { s.accent } else { s.text.with_alpha(0.2) }) })
+                v.col_ix(i, ui.Box { style, ..ui.Box.fixed(28.0, 28.0) }) { v =>
+                    v.on_click(.Do(.Background(i)))
+                    v.describe_label("Canvas background ${i + 1}")
+                }
+            }
+        }
+    }
+}
+
+priv const CONTEXT_W: f32 = 224.0
+
+pub fn draw_context(a: App, s: Skin, mut v: ui.View<Msg>, at: Pt) {
+    let some = !a.ed.selection.is_empty()
+    let grouped = a.ed.any_selected({ e => e.group_id.is_some() })
+    let locked = a.ed.all_locked()
+    let height = (if some { 13.0 * ITEM_H + 4.0 * 11.0 } else { 3.0 * ITEM_H + 11.0 }) + 14.0
+    let x = std.f32.max(std.f32.min(at.x, a.w - CONTEXT_W - 8.0), 8.0)
+    let y = std.f32.max(std.f32.min(at.y, a.h - height - 8.0), if s.mac && x < 90.0 { 40.0 } else { 8.0 })
+    let frame = ui.Box { style: corner(mut v, x, y), ..ui.Box.fill() }
+    let on: ButtonState = .Idle
+    let changes: ButtonState = if locked { .Off } else { .Idle }
+    over_board(mut v, ui.Color.clear(), frame, .Do(.Dismiss)) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 7.0, true), w: .Fixed { pt: CONTEXT_W }, h: .Hug }) { v =>
+            if some {
+                menu_item(s, mut v, "cut", .None, "Cut", hint_of(.Cut, s.mac), changes, .Cut)
+                menu_item(s, mut v, "copy", .None, "Copy", hint_of(.Copy, s.mac), on, .Copy)
+            }
+            menu_item(s, mut v, "paste", .None, "Paste", hint_of(.Paste, s.mac), on, .Paste)
+            if some {
+                menu_item(s, mut v, "duplicate", .None, "Duplicate", hint_of(.Duplicate, s.mac), on, .Duplicate)
+                rule(s, mut v, "rule-1")
+                for z in [ZMove.Front, ZMove.Forward, ZMove.Backward, ZMove.Back] {
+                    let name = match z { .Front => "Bring to front", .Forward => "Bring forward", .Backward => "Send backward", .Back => "Send to back" }
+                    menu_item(s, mut v, name, .None, name, hint_of(.Order(z), s.mac), changes, .Order(z))
+                }
+                rule(s, mut v, "rule-2")
+                if grouped { menu_item(s, mut v, "ungroup", .None, "Ungroup", hint_of(.Ungroup, s.mac), on, .Ungroup) } else {
+                    menu_item(s, mut v, "group", .None, "Group", hint_of(.Group, s.mac), if a.ed.selection.len() > 1 { on } else { .Off }, .Group)
+                }
+                menu_item(s, mut v, "lock", .None, if locked { "Unlock" } else { "Lock" }, hint_of(.ToggleLock, s.mac), on, .ToggleLock)
+            }
+            rule(s, mut v, "rule-3")
+            menu_item(s, mut v, "all", .None, "Select all", hint_of(.SelectAll, s.mac), on, .SelectAll)
+            menu_item(s, mut v, "fit", .None, "Zoom to fit", hint_of(.ZoomFit, s.mac), on, .ZoomFit)
+            if some {
+                rule(s, mut v, "rule-4")
+                menu_item(s, mut v, "delete", .None, "Delete", hint_of(.Delete, s.mac), changes, .Delete)
+            }
+        }
+    }
+}
+
+/// The search box shared by the palette and Find. Up, Down and Enter work while it has the focus.
+priv fn search_box(a: App, s: Skin, mut v: ui.View<Msg>, prompt: str) {
+    let style = v.style(ui.Style { bg: .Some(s.field), radius: 8.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("search", ui.Box { style, gap: 8.0, align: .Center, w: .Fill, h: .Fixed { pt: 40.0 } }) { v =>
+        draw_icon(mut v, .Search, s.muted, 18.0)
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if a.query.is_empty() { s.muted } else { s.text }), font: ui.Font.sized(14.0, s.faces.normal) })
+        v.field("query", prompt, a.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: clear }, |move t: str| -> Msg { .Query(t) })
+        v.on_key(.Down, ui.Mods {}, .Pick { by: 1 })
+        v.on_key(.Up, ui.Mods {}, .Pick { by: -1 })
+        v.on_key(.Enter, ui.Mods {}, .RunPick)
+        v.on_key(.Enter, ui.Mods { shift: true }, .Pick { by: -1 })
+        v.on_key(.Escape, ui.Mods {}, .Do(.Dismiss))
+    }
+}
+
+/// Rows the palette shows at once.
+priv const PALETTE_ROWS: u64 = 10
+
+pub fn draw_palette(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let found = search_commands(a.query)
+    let frame = ui.Box { style: corner(mut v, 0.0, std.f32.min(a.h * 0.12, 150.0)), ..ui.Box.fill().with_align(.Center) }
+    over_board(mut v, s.scrim(), frame, .Do(.Dismiss)) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 12.0, true), gap: 8.0, w: .Fixed { pt: 520.0 }, h: .Hug }) { v =>
+            search_box(a, s, mut v, "Search tools, actions and settings")
+            if found.is_empty() {
+                v.col("none", ui.Box { justify: .Center, w: .Fill, h: .Fixed { pt: 70.0 }, ..ui.Box.fill().with_align(.Center) }) { v =>
+                    words(mut v, "text", "No command matches", 13.0, s.faces.normal, s.muted)
+                }
+                return
+            }
+            // The window of rows follows the highlighted one.
+            let shown: u64 = if a.h < 660.0 { 9 } else { PALETTE_ROWS }
+            let from = if a.pick >= shown { a.pick + 1 - shown } else { 0 }
+            v.col("rows", ui.Box { w: .Fill, h: .Hug }) { v =>
+                for i in from..std.num.min(from + shown, found.len()) { palette_row(a, s, mut v, i, found[i], i == a.pick) }
+            }
+            v.on_input { move ev => match ev.kind {
+                .Wheel { dy, .. } if dy != 0.0 => .Send(.Pick { by: if dy < 0.0 { -1 } else { 1 } })
+                _ => .Pass
+            } }
+            v.row("tips", ui.Box { align: .Center, gap: 6.0, w: .Fill, h: .Fixed { pt: 28.0 }, pad: ui.Insets.xy(8.0, 0.0) }) { v =>
+                words(mut v, "count", "${a.pick + 1} of ${found.len()}", 12.0, s.faces.medium, s.muted)
+                v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+                key_cap(s, mut v, "run", "Enter")
+                words(mut v, "apply", "Run", 12.0, s.faces.medium, s.muted)
+                key_cap(s, mut v, "dismiss", "Esc")
+                words(mut v, "close", "Close", 12.0, s.faces.medium, s.muted)
+            }
+        }
+    }
+}
+
+priv fn palette_row(a: App, s: Skin, mut v: ui.View<Msg>, ix: u64, c: Command, picked: bool) {
+    let style = v.style(ui.Style { radius: 7.0, bg: .Some(if picked { s.active } else { ui.Color.clear() }), hover_bg: if picked { .None } else { .Some(s.hover) }, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row_ix(ix, ui.Box { style, align: .Center, gap: 10.0, w: .Fill, h: .Fixed { pt: 34.0 } }) { v =>
+        v.on_click(.Do(c.action))
+        let ink = if picked { s.accent } else { s.text }
+        v.text_box("section", c.section.title(), .Fixed { pt: 58.0 }, line_box(11.5), v.style(ui.Style { font: ui.Font.sized(11.5, s.faces.normal), color: .Some(s.muted) }))
+        if c.action is .Use(tool) { draw_icon(mut v, .Tool(tool), ink, 19.0) }
+        words(mut v, "name", c.label, 13.5, s.faces.normal, ink)
+        if a.is_on(c.action) { draw_icon(mut v, .Check, s.accent, 15.0) }
+        v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+        let hint = c.hint(s.mac)
+        if !hint.is_empty() { key_cap(s, mut v, "keys", hint) }
+    }
+}
+
+/// Whether a command that switches something finds it switched on.
+pub fn App.is_on(a: App, action: Action) -> bool {
+    match action {
+        .Use(t) => a.ed.tool == t
+        .ToggleToolLock => a.ed.tool_locked
+        .ToggleGrid => a.ed.prefs.grid_visible
+        .ToggleSnap => a.ed.prefs.snap_to_grid
+        .ToggleGuides => a.ed.prefs.smart_guides
+        .ToggleMinimap => a.ed.prefs.minimap_visible
+        .ToggleZen => a.ed.prefs.zen_mode
+        _ => false
+    }
+}
+
+pub fn draw_find(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let n = a.matches().len()
+    let note = if a.query.trim().is_empty() { "Type to search the text on the board" } else if n == 0 { "No match" } else { "${a.pick + 1} of $n" }
+    let frame = ui.Box { style: corner(mut v, 0.0, s.top() + 60.0), ..ui.Box.fill().with_align(.Center) }
+    over_board(mut v, ui.Color.clear(), frame, .Do(.Dismiss)) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 9.0, true), gap: 7.0, w: .Fixed { pt: 380.0 }, h: .Hug }) { v =>
+            search_box(a, s, mut v, "Find on canvas")
+            v.row("status", ui.Box { align: .Center, w: .Fill, h: .Fixed { pt: 26.0 }, pad: ui.Insets.xy(4.0, 0.0) }) { v =>
+                words(mut v, "note", note, 12.0, s.faces.normal, s.muted)
+                v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+                for (key, icon, by) in [("previous", Icon.Up, -1i64), ("next", Icon.Down, 1i64)] {
+                    let style = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(s.hover) })
+                    v.col(key, ui.Box { style, justify: .Center, ..ui.Box.fixed(26.0, 26.0).with_align(.Center) }) { v =>
+                        if n > 0 { v.on_click(.Pick { by }) }
+                        v.describe_label(key)
+                        draw_icon(mut v, icon, if n > 0 { s.text } else { s.muted.scale_alpha(0.45) }, 18.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Heading with a close button, shared by the larger windows.
+priv fn title_bar(s: Skin, mut v: ui.View<Msg>, title: str) {
+    v.row("title", ui.Box { align: .Center, w: .Fill, h: .Fixed { pt: 34.0 } }) { v =>
+        words(mut v, "name", title, 18.0, s.faces.semibold, s.text)
+        v.describe_heading()
+        v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+        s.icon_button(mut v, "close", "Close", .Close, 30.0, 30.0, .Idle, .Dismiss)
+    }
+}
+
+priv const SHORTCUT_ROW: f32 = 25.0
+
+/// Pointer moves that no menu can show. Only a Mac tells the app about a pinch and a drop.
+priv const GESTURES: [(str, str); 7] = [
+    ("Pan", "Middle drag, or Space and drag"),
+    ("Edit a label", "Double-click a shape or a line"),
+    ("Line with bends", "Click each point, then Enter"),
+    ("Wrap a text", "Drag its left or right handle"),
+    ("Copy while dragging", "Alt and drag"),
+    ("Keep the shape", "Shift and drag"),
+    ("Ignore snapping", "Ctrl or Cmd and drag"),
+]
+
+priv fn gestures(mac: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("Zoom", if mac { "Pinch or Cmd + wheel" } else { "Ctrl and wheel" })]
+    if mac { out.push(("Add images", "Drag & drop images onto the canvas")) }
+    for (name, how) in GESTURES { out.push((name.clone(), how.clone())) }
+    out
+}
+
+/// Each page pairs two short reference lists. Neither column needs scrolling at 900 by 600.
+pub fn draw_shortcuts(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let tab = a.shortcut_tab
+    let all = [c for c in move commands() if !c.chords.is_empty()]
+    let left = [c.clone() for c in all if match tab { 0 => c.section is .Tools, 1 => c.section is .Arrange, _ => c.section is .File | .Help }]
+    let right = [c.clone() for c in all if match tab { 0 => c.section is .Edit, 1 => c.section is .View, _ => false }]
+    let moves = gestures(s.mac)
+    // Keep the tabs in place when switching to a shorter list.
+    let rows = std.num.max(TOOLBAR.len() + 1, std.num.max(left.len(), if tab == 2 { moves.len() } else { right.len() }))
+    let need = rows.to_f32() * SHORTCUT_ROW + 30.0
+    let room = std.f32.max(a.h - 212.0, 100.0)
+    let frame = ui.Box { justify: .Center, ..ui.Box.fill().with_align(.Center) }
+    over_board(mut v, s.scrim(), frame, .Do(.Dismiss)) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 18.0, true), gap: 10.0, w: .Fixed { pt: std.f32.min(760.0, a.w - 16.0) }, h: .Hug }) { v =>
+            title_bar(s, mut v, "Keyboard shortcuts & gestures")
+            let rail = v.style(ui.Style { bg: .Some(s.field), radius: 11.0, pad: ui.Insets.all(3.0) })
+            v.row("tabs", ui.Box { style: rail, gap: 3.0, w: .Fill, h: .Hug }) { v =>
+                let names = ["Draw & edit", "Arrange & view", "Files & gestures"]
+                for i in 0..3 {
+                    let picked = i == tab
+                    let style = v.style(ui.Style {
+                        radius: 8.0, animate: true
+                        font: ui.Font.aligned(13.0, s.faces.medium, .Center), color: .Some(if picked { s.accent } else { s.muted })
+                        bg: .Some(if picked { s.panel } else { ui.Color.clear() }), hover_bg: .Some(s.hover), pressed_bg: .Some(s.active)
+                    })
+                    v.button_box(names[i], names[i], .Fill, .Fixed { pt: 30.0 }, style, .ShortcutTab(i))
+                }
+            }
+            v.key(.Left, ui.Mods {}, .ShortcutTab((tab + 2) % 3))
+            v.key(.Right, ui.Mods {}, .ShortcutTab((tab + 1) % 3))
+            let size = ui.Box { w: .Fill, h: .Fixed { pt: std.f32.min(need, room) } }
+            if need <= room { v.col("body", size) { v => shortcut_columns(s, mut v, left, right, moves, tab) } } else {
+                v.scroll("body", size) { v => shortcut_columns(s, mut v, left, right, moves, tab) }
+            }
+        }
+    }
+}
+
+priv fn shortcut_columns(s: Skin, mut v: ui.View<Msg>, left: Vec<Command>, right: Vec<Command>, moves: Vec<(str, str)>, tab: u64) {
+    v.row("columns", ui.Box { gap: 36.0, w: .Fill, h: .Hug }) { v =>
+        v.col("left", ui.Box { w: .Fill, h: .Hug }) { v =>
+            shortcut_list(s, mut v, match tab { 0 => "Drawing tools", 1 => "Arrange", _ => "Files & commands" }, left)
+        }
+        v.col("right", ui.Box { w: .Fill, h: .Hug }) { v =>
+            if tab != 2 { shortcut_list(s, mut v, if tab == 0 { "Editing" } else { "Canvas & view" }, right) } else {
+                shortcut_heading(s, mut v, "Pointer gestures")
+                for i in 0..moves.len() {
+                    v.row_ix(i, ui.Box { align: .Center, w: .Fill, h: .Fixed { pt: SHORTCUT_ROW } }) { v =>
+                        words(mut v, "name", moves[i].0, 13.0, s.faces.normal, s.text)
+                        v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+                        words(mut v, "how", moves[i].1, 12.0, s.faces.normal, s.muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn shortcut_heading(s: Skin, mut v: ui.View<Msg>, title: str) {
+    v.row("heading", ui.Box { align: .Center, w: .Fill, h: .Fixed { pt: 30.0 } }) { v =>
+        words(mut v, "label", title, 13.0, s.faces.semibold, s.accent)
+    }
+}
+
+priv fn shortcut_list(s: Skin, mut v: ui.View<Msg>, title: str, list: Vec<Command>) {
+    shortcut_heading(s, mut v, title)
+    for i in 0..list.len() {
+        let c = list[i]
+        v.row_ix(i, ui.Box { gap: 6.0, align: .Center, w: .Fill, h: .Fixed { pt: SHORTCUT_ROW } }) { v =>
+            if c.action is .Use(tool) { draw_icon(mut v, .Tool(tool), s.muted, 17.0) }
+            words(mut v, "name", c.label, 13.0, s.faces.normal, s.text)
+            v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+            key_cap(s, mut v, "keys", c.hint(s.mac))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ButtonLook { Quiet, Main, Danger, Off }
+
+/// A button of a window: gray, in the accent color, or red for what cannot be taken back. `Off`
+/// is dimmed and does nothing.
+priv fn wide_button(s: Skin, mut v: ui.View<Msg>, key: str, label: str, look: ButtonLook, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(match look { .Quiet | .Off => s.field, .Main => s.accent, .Danger => s.danger })
+        hover_bg: if look is .Quiet { .Some(s.hover) } else { .None }
+        hover_opacity: .Some(0.90), pressed_opacity: .Some(0.78)
+        color: .Some(match look { .Quiet => s.text, .Off => s.muted.scale_alpha(0.5), _ => s.on_accent })
+        radius: 8.0
+        font: ui.Font.aligned(13.0, s.faces.medium, .Center)
+    })
+    let w = std.f32.max(text_width(label, .Normal, 13.0) + 32.0, 92.0)
+    if look is .Off {
+        v.text_box(key, label, .Fixed { pt: w }, .Fixed { pt: 36.0 }, style)
+        v.describe(ui.DISABLED, "")
+        return
+    }
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 36.0 }, style, msg)
+}
+
+/// An answer of a question: its key in the view, its name, its look and what it does.
+priv struct Answer { key: str, label: str, look: ButtonLook, action: Action }
+
+/// A question before something that cannot simply go on. `enter` is what the Enter key does.
+priv struct Question { title: str, lines: Vec<str>, answers: Vec<Answer>, enter: Action, outside: Msg }
+
+/// What the open question window asks, or none when the window is another one.
+priv fn App.question(a: App) -> Option<Question> {
+    let cancel = Answer { key: "cancel", label: "Cancel", look: .Quiet, action: .Dismiss }
+    match a.overlay {
+        .Unsaved(after) => {
+            let before = match after { .Exit => "before you close Blood Draw", .New => "before you start a new one", .Reset => "before you clear the canvas", .Open | .OpenDropped => "before you open another one" }
+            .Some(Question {
+                title: "Save changes to ${fit_name(a.shown_name(), 216.0, 18.0)}?"
+                lines: ["Save the drawing $before.", "Your changes are lost if you don't save them."]
+                answers: [
+                    Answer { key: "discard", label: "Don't Save", look: .Danger, action: .GoWithoutSaving }
+                    cancel
+                    Answer { key: "save", label: "Save", look: .Main, action: .SaveAndGo }
+                ]
+                enter: .SaveAndGo
+                outside: .Do(.Dismiss)
+            })
+        }
+        .Replace => {
+            let name = match a.pending { .Some((_job, path)) => file_name(path), .None => "" }
+            .Some(Question {
+                title: "Replace ${fit_name(name, 287.0, 18.0)}?"
+                lines: ["A file with this name exists in that folder.", "Its contents are lost if you replace it."]
+                answers: [cancel, Answer { key: "replace", label: "Replace", look: .Danger, action: .ReplaceFile }]
+                enter: .Dismiss
+                outside: .Do(.Dismiss)
+            })
+        }
+        .Restore => {
+            let (name, count) = match a.recovered { .Some(b) => (if b.name.is_empty() { "Untitled" } else { b.name.clone() }, b.doc.elements.len()), .None => ("", 0u64) }
+            .Some(Question {
+                title: "Unsaved drawing recovered"
+                lines: ["Blood Draw closed before ${fit_name(name, 154.0, 14.0)} was saved.", "It has ${counted(count, "element")}. You can go on where you stopped."]
+                answers: [
+                    Answer { key: "discard", label: "Discard", look: .Quiet, action: .DropWork }
+                    Answer { key: "restore", label: "Restore", look: .Main, action: .RestoreWork }
+                ]
+                enter: .RestoreWork
+                // Only an answer closes this one, because Discard deletes the recovered drawing.
+                outside: .Start
+            })
+        }
+        _ => .None
+    }
+}
+
+/// Asks, with the safe answer in the accent color.
+pub fn draw_question(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let .Some(q) = a.question() else { return }
+    let frame = ui.Box { justify: .Center, ..ui.Box.fill().with_align(.Center) }
+    over_board(mut v, s.scrim(), frame, q.outside.clone()) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 22.0, true), gap: 16.0, w: .Fixed { pt: 440.0 }, h: .Hug }) { v =>
+            v.text_box("title", q.title, .Fill, line_box(17.0), v.style(ui.Style { font: ui.Font.sized(17.0, s.faces.semibold), color: .Some(s.text) }))
+            v.describe_heading()
+            v.col("lines", ui.Box { gap: 3.0, w: .Fill, h: .Hug }) { v =>
+                for i in 0..q.lines.len() { words(mut v, "line-$i", q.lines[i], 13.5, s.faces.normal, s.muted) }
+            }
+            v.key(.Enter, ui.Mods {}, .Do(q.enter))
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End, w: .Fill, h: .Hug }) { v =>
+                for x in q.answers { wide_button(s, mut v, x.key, x.label, x.look, .Do(x.action)) }
+            }
+        }
+    }
+}
+
+/// A name on the left and a few choices on the right, one of them on.
+priv fn choice_row(s: Skin, mut v: ui.View<Msg>, key: str, label: str, options: [(str, ExportEdit, bool)], enabled: bool) {
+    v.row(key, ui.Box { align: .Center, w: .Fill, h: .Fixed { pt: 34.0 } }) { v =>
+        words(mut v, "name", label, 13.0, s.faces.normal, if enabled { s.text } else { s.muted.scale_alpha(0.6) })
+        v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+        let well = v.style(ui.Style { bg: .Some(s.field), radius: 9.0, pad: ui.Insets.all(2.0) })
+        v.row("choices", ui.Box { style: well, gap: 2.0, ..ui.Box.hug() }) { v =>
+            for (name, edit, on) in options {
+                let live = enabled || on
+                let style = v.style(ui.Style {
+                    radius: 7.0
+                    bg: .Some(if on { s.active } else { ui.Color.clear() })
+                    hover_bg: if on || !live { .None } else { .Some(s.hover) }
+                    color: .Some(if on { s.accent } else if live { s.text } else { s.muted.scale_alpha(0.5) })
+                    font: ui.Font.aligned(12.5, s.faces.medium, .Center)
+                })
+                let w = std.f32.max(text_width(name, .Normal, 12.5) + 22.0, 48.0)
+                // A choice that cannot be made now opens the window again as it is.
+                v.button_box(name, name, .Fixed { pt: w }, .Fixed { pt: 28.0 }, style, .Do(.SetExport(if live { edit } else { options[0].1 })))
+            }
+        }
+    }
+}
+
+pub fn draw_export(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let x = a.export
+    let png = x.format is .Png
+    let sheet = a.sheet()
+    let none = sheet.is_none()
+    let frame = ui.Box { justify: .Center, ..ui.Box.fill().with_align(.Center) }
+    over_board(mut v, s.scrim(), frame, .Do(.Dismiss)) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 22.0, true), gap: 9.0, w: .Fixed { pt: 460.0 }, h: .Hug }) { v =>
+            title_bar(s, mut v, "Export drawing")
+            choice_row(s, mut v, "format", "Format", [("PNG", .Format(.Png), png), ("SVG", .Format(.Svg), !png)], true)
+            if png { choice_row(s, mut v, "scale", "Scale", [("1×", .Scale(1), x.scale == 1), ("2×", .Scale(2), x.scale == 2), ("3×", .Scale(3), x.scale == 3)], true) }
+            choice_row(s, mut v, "scope", "Content", [("Entire scene", .SelectionOnly(false), !x.selection_only), ("Selection only", .SelectionOnly(true), x.selection_only)], !a.ed.selection.is_empty())
+            choice_row(s, mut v, "paper", "Background", [("With background", .Paper(true), x.paper), ("Transparent", .Paper(false), !x.paper)], true)
+            v.row("size", ui.Box { align: .Center, w: .Fill, h: .Fixed { pt: 30.0 } }) { v =>
+                words(mut v, "name", "Size", 13.0, s.faces.normal, s.text)
+                v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+                let text = match sheet {
+                    .Some(k) => {
+                        let reduced = png && k.scale < x.scale.to_f32() - 0.001
+                        "${k.w} × ${k.h} px${if reduced { " (largest possible)" } else { "" }}"
+                    }
+                    .None => "Nothing to export"
+                }
+                words(mut v, "value", text, 13.0, s.faces.medium, s.muted)
+            }
+            if !none { v.key(.Enter, ui.Mods {}, .Do(.RunExport)) }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End, w: .Fill, h: .Hug }) { v =>
+                if png { wide_button(s, mut v, "copy", "Copy PNG to clipboard", if none { .Off } else { .Quiet }, .Do(.CopyPng)) }
+                wide_button(s, mut v, "file", "Export to file...", if none { .Off } else { .Main }, .Do(.RunExport))
+            }
+        }
+    }
+}

@@ -1,0 +1,186 @@
+/// Tests for the `.bdraw` file and for reading `.excalidraw` files.
+namespace blood_draw
+
+test "base64 survives the round trip at every length" {
+    for n in 0..70 {
+        let raw = [(i * 37 + n).to_u8() for i in 0..n if i < 256]
+        let text = ""
+        push_base64(mut text, raw)
+        assert text.len() == (n + 2) / 3 * 4
+        assert read_base64(text)? == raw
+    }
+    let text = ""
+    push_base64(mut text, std.bytes.of_str("Blood Draw!"))
+    assert text == "Qmxvb2QgRHJhdyE="
+    assert (try read_base64("Qmx*")).ok().is_none()
+}
+
+test "base64 of a 22 MB image is exact" {
+    let raw = test_bmp(3200, 2400)
+    let text = std.text.with_capacity(raw.len() / 3 * 4 + 8)
+    push_base64(mut text, raw)
+    assert read_base64(text)? == raw
+}
+
+/// A board with one of everything, an image, and a camera away from the origin.
+priv fn full_board() -> App fails { image.Error } {
+    let a = App { w: 1440.0, h: 900.0 }
+    a.ed.doc = demo_doc()
+    a.take_image("photo \"one\".png", image.png_encode(quarters(64))?, false)
+    let last = a.ed.doc.elements.len() - 1
+    a.ed.doc.elements[last].angle = 0.5
+    a.ed.doc.elements[last].flip_h = true
+    a.ed.doc.elements[last].image_border = true
+    a.ed.doc.elements[last].locked = true
+    a.ed.doc.elements[0].group_id = .Some(3)
+    a.ed.doc.elements[1].group_id = .Some(3)
+    a.ed.doc.next_group = 4
+    a.ed.doc.elements[1].text = "Ünïcode \"quotes\" \\ and\nlines ✓"
+    a.ed.cam = Camera { x: -120.5, y: 64.25, zoom: 1.75 }
+    a.ed.prefs = Prefs { theme: .Dark, snap_to_grid: true, minimap_visible: true, grid_visible: false }
+    a
+}
+
+test "a saved board opens exactly as it was" {
+    let a = full_board()?
+    let text = encode_board(a.ed.doc, a.ed.prefs, a.ed.cam, a.assets)
+    let b = decode_board(text)?
+    assert b.doc.elements == a.ed.doc.elements
+    assert b.doc.elements.any({ e => e.start_binding.is_some() && e.end_binding.is_some() })
+    assert b.prefs == a.ed.prefs.of_board()
+    assert b.cam == .Some(a.ed.cam)
+    assert b.skipped == 0
+    assert b.assets.assets.len() == 1
+    let was = a.assets.assets[0].bytes.view_of()
+    assert b.assets.assets[0].bytes == was
+    assert b.assets.assets[0].name == "photo \"one\".png"
+    assert b.assets.assets[0].id == a.assets.assets[0].id
+    // Saving what was opened gives the same file.
+    let cam = b.cam ?? Camera {}
+    assert encode_board(b.doc, a.ed.prefs, cam, b.assets) == text
+}
+
+test "a saved board is plain JSON and leaves out images nobody uses" {
+    let a = full_board()?
+    let _ = a.assets.add("unused.png", image.png_encode(quarters(8))?)?
+    let text = encode_board(a.ed.doc, a.ed.prefs, a.ed.cam, a.assets)
+    let json = std.json.Doc.parse(text)?
+    let root = json.root()
+    assert text_of(root, "type") == "blood-draw"
+    assert num(root, "version", 0.0) == 1.0
+    let .Some(assets) = root.get("assets") else { assert false; return }
+    assert assets.len() == 1
+    let .Some(first) = assets.at(0) else { assert false; return }
+    assert text_of(first, "mime") == "image/png"
+    assert num(first, "width", 0.0) == 64.0
+}
+
+test "files that are not boards are refused with a reason" {
+    assert (try decode_board("")).err() == .Some(BoardProblem.NotABoard)
+    assert (try decode_board("not json")).err() == .Some(BoardProblem.NotABoard)
+    assert (try decode_board("{\"hello\": 1}")).err() == .Some(BoardProblem.NotABoard)
+    assert (try decode_board("{\"type\":\"blood-draw\",\"version\":1,\"elements\":7}")).err() == .Some(BoardProblem.Damaged)
+    let newer = (try decode_board("{\"type\":\"blood-draw\",\"version\":9}")).err()
+    assert newer == .Some(BoardProblem.TooNew { version: 9 })
+    assert BoardProblem.TooNew { version: 9 }.text("a.bdraw") == "a.bdraw needs a newer Blood Draw (file version 9)"
+    // A file that was cut off anywhere never opens as half a board.
+    let whole = encode_board(demo_doc(), Prefs {}, Camera {}, AssetStore {})
+    for i in 1..20 {
+        let at = whole.len() * i / 20
+        assert (try decode_board(whole[0..at])).ok().is_none()
+    }
+}
+
+test "an edited file cannot bring in broken numbers, ids or bindings" {
+    let d = Doc {}
+    d.elements = [
+        Element { id: 4, kind: .Rectangle, w: 10.0, h: 10.0, look: Look { opacity: 7.0 } }
+        Element { id: 4, kind: .Ellipse, w: 10.0, h: 10.0 }
+        Element { id: 9, kind: .Rectangle, x: 1.0e30, w: 10.0, h: 10.0 }
+        Element { id: 5, kind: .Arrow, points: [Pt {}, pt(5.0, 5.0)], start_binding: .Some(4), end_binding: .Some(9) }
+        Element { id: 6, kind: .Line }
+    ]
+    d.repair()
+    assert d.elements.len() == 3
+    assert d.elements[0].look.opacity == 1.0
+    assert d.elements[1].id != 4
+    assert d.elements[2].start_binding == .Some(4)
+    assert d.elements[2].end_binding == .None
+    assert d.next_id > d.elements[1].id
+}
+
+test "a missing or damaged picture is counted and the rest of the board opens" {
+    let a = full_board()?
+    let text = encode_board(a.ed.doc, a.ed.prefs, a.ed.cam, a.assets)
+    let b = decode_board(text.replace("\"data\":\"iVBOR", "\"data\":\"AAAAA"))?
+    assert b.skipped == 1
+    assert b.doc.elements.len() == a.ed.doc.elements.len()
+    assert b.doc.elements[b.doc.elements.len() - 1].image_asset_id == .None
+}
+
+priv const SCENE: str = r##"{
+  "type": "excalidraw", "version": 2, "source": "https://excalidraw.com",
+  "elements": [
+    {"id":"box","type":"rectangle","x":100,"y":80,"width":200,"height":100,"angle":0.5,"strokeColor":"#1971c2","backgroundColor":"#a5d8ff",
+     "fillStyle":"solid","strokeWidth":4,"strokeStyle":"dashed","roughness":0,"opacity":60,"groupIds":["g1"],"roundness":{"type":3},"seed":77,
+     "boundElements":[{"id":"label","type":"text"}],"locked":true,"isDeleted":false},
+    {"id":"label","type":"text","x":150,"y":110,"width":80,"height":25,"text":"Hel\nlo","originalText":"Hello","fontSize":28,"fontFamily":3,
+     "textAlign":"center","containerId":"box","strokeColor":"#1971c2"},
+    {"id":"round","type":"ellipse","x":500,"y":80,"width":120,"height":90,"strokeColor":"#e03131","backgroundColor":"transparent",
+     "fillStyle":"hachure","strokeWidth":1,"roughness":2,"opacity":100,"groupIds":["g1"],"roundness":null,"seed":5},
+    {"id":"gem","type":"diamond","x":500,"y":300,"width":120,"height":90,"backgroundColor":"#ffec99","fillStyle":"cross-hatch","strokeWidth":2,"roughness":1},
+    {"id":"link","type":"arrow","x":310,"y":130,"width":180,"height":10,"points":[[0,0],[90,20],[180,-10]],"startBinding":{"elementId":"box","focus":0,"gap":4},
+     "endBinding":{"elementId":"round","focus":0,"gap":4},"startArrowhead":null,"endArrowhead":"triangle","strokeWidth":2},
+    {"id":"pen","type":"freedraw","x":10,"y":10,"width":30,"height":30,"points":[[0,0],[10,12],[30,30]],"strokeWidth":2},
+    {"id":"words","type":"text","x":20,"y":400,"width":90,"height":25,"text":"Two\nlines","fontSize":20,"fontFamily":2,"textAlign":"left"},
+    {"id":"area","type":"frame","x":0,"y":0,"width":900,"height":600,"name":"Plan"},
+    {"id":"pic","type":"image","x":700,"y":80,"width":64,"height":64,"fileId":"f1","scale":[-1,1],"status":"saved"},
+    {"id":"lost","type":"image","x":700,"y":200,"width":64,"height":64,"fileId":"nope","scale":[1,1]},
+    {"id":"gone","type":"rectangle","x":0,"y":0,"width":5,"height":5,"isDeleted":true},
+    {"id":"odd","type":"hologram","x":0,"y":0,"width":5,"height":5}
+  ],
+  "appState": {"viewBackgroundColor":"#ffffff","theme":"light"},
+  "files": {"f1":{"mimeType":"image/gif","id":"f1","dataURL":"data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs="}}
+}"##
+
+test "an Excalidraw drawing opens with its shapes, labels, links and pictures" {
+    let b = decode_board(SCENE)?
+    let e = b.doc.elements
+    // The label went into its box, and the deleted and unknown ones stayed out.
+    assert [x.kind for x in e] == [ElementKind.Rectangle, .Ellipse, .Diamond, .Arrow, .Freedraw, .Text, .Frame, .Image, .Image]
+    assert b.skipped == 1
+    assert b.unknown == [("hologram", 1u64)]
+    assert b.left_out() == "1 image could not be read. Not supported: 1 hologram"
+    let box = e[0]
+    assert box.bounds() == Bounds { x: 100.0, y: 80.0, w: 200.0, h: 100.0 }
+    assert box.angle == 0.5 && box.locked && box.seed == 77
+    assert box.text == "Hello"
+    assert box.look.font_size == 28.0 && box.look.font_family is .Code && box.look.text_align is .Center
+    assert box.look.stroke_color == 0x1971C2 && box.look.fill_color == .Some(0xA5D8FF)
+    assert box.look.fill_style is .Solid && box.look.stroke_width is .Bold && box.look.stroke_style is .Dashed
+    assert box.look.roughness is .Architect && box.look.edges is .Round
+    assert (box.look.opacity - 0.6).abs() < 0.001
+    assert e[1].look.fill_color == .None && e[1].look.roughness is .Cartoonist && e[1].look.stroke_width is .Thin
+    assert box.group_id.is_some() && box.group_id == e[1].group_id
+    assert e[2].look.fill_style is .CrossHatch
+    let link = e[3]
+    assert link.start_binding == .Some(box.id) && link.end_binding == .Some(e[1].id)
+    assert link.look.start_head is .None && link.look.end_head is .Triangle
+    assert e[4].points.len() == 3
+    assert e[5].text == "Two\nlines" && e[5].look.font_family is .Normal
+    assert e[6].text == "Plan"
+    assert e[7].flip_h && !e[7].flip_v
+    assert e[7].image_asset_id == .Some(b.assets.assets[0].id)
+    assert b.assets.assets[0].name == "image-1.gif"
+    assert e[8].image_asset_id == .None
+    assert b.cam.is_none()
+}
+
+test "colors are read in every length" {
+    assert parse_color("#1971c2") == .Some(0x1971C2)
+    assert parse_color("#FFF") == .Some(0xFFFFFF)
+    assert parse_color("#1971c280") == .Some(0x1971C2)
+    assert parse_color("transparent") == .None
+    assert parse_color("#12") == .None
+    assert parse_color("#12345g") == .None
+}

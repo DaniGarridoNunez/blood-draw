@@ -1,0 +1,543 @@
+/// What the pointer does on the board: one gesture from press to release, and the hover cursor.
+namespace blood_draw
+
+pub enum Gesture {
+    None
+    Pan { from: Pt, cam: Camera }
+    /// Ends where the pointer is; `base` was selected before and stays selected.
+    Marquee { from: Pt, base: Set<u64> }
+    Create { id: u64, from: Pt }
+    Draw { id: u64 }
+    Move { from: Pt, origins: Map<u64, Pt>, box: Bounds, others: Vec<Bounds>, moved: bool }
+    Resize { handle: Handle, grab: Pt, box: Bounds, angle: f32, before: Vec<Element> }
+    Rotate { center: Pt, start: f32, before: Vec<Element> }
+    /// Drags one point of a line.
+    Point { id: u64, ix: u64 }
+    /// A press on the middle of piece `ix` of a line. A bend appears once the pointer moves away.
+    Bend { id: u64, ix: u64, from: Pt }
+    /// A line that grows by one point with every press. Its last point follows the pointer.
+    Path { id: u64 }
+    Erase { last: Pt }
+}
+
+/// Screen points the pointer must travel before a press becomes a drag.
+priv const DRAG_SLOP: f32 = 3.0
+/// Screen points within which smart guides pull.
+priv const GUIDE_REACH: f32 = 6.0
+/// Screen points between two samples of a freehand stroke.
+priv const DRAW_STEP: f32 = 2.0
+pub const NOTE_SIZE: f32 = 180.0
+/// Neighbours the smart guides compare with, at most.
+priv const GUIDE_NEIGHBOURS: u64 = 200
+
+pub fn App.world(a: App, p: Pt) -> Pt { a.ed.cam.to_world(p) }
+
+/// The world point under `p`, on the grid when snapping is on. Cmd or Ctrl turns snapping off.
+pub fn App.snapped(a: App, p: Pt, mods: ui.Mods) -> Pt {
+    let w = a.world(p)
+    if a.ed.prefs.snap_to_grid && !mods.cmd { snap_to_grid(w) } else { w }
+}
+
+pub fn App.pointer_down(mut a: App, p: Pt, button: ui.Button, clicks: u32, mods: ui.Mods) {
+    a.pointer = p
+    a.welcome = false
+    a.overlay = .None
+    if a.gesture is .Path { .. } {
+        if button is .Left { a.press_path(p, clicks, mods) } else { a.finish_path() }
+        return
+    }
+    if !(a.gesture is .None) { a.cancel_gesture() }
+    let w = a.world(p)
+    if a.edit is .Some(t) {
+        if button is .Left && a.click_in_text(t, w, clicks, mods) { return }
+        a.finish_edit()
+    }
+    if button is .Middle || (button is .Left && (a.ed.tool is .Hand || a.space_held)) {
+        a.gesture = .Pan { from: p, cam: a.ed.cam }
+        a.cursor = .Grabbing
+        return
+    }
+    if button is .Right {
+        a.context_menu(p)
+        return
+    }
+    if !(button is .Left) { return }
+    match a.ed.tool {
+        .Select => a.press_select(p, clicks, mods)
+        .Text => {
+            // Text on a shape becomes its label.
+            if a.ed.doc.container_at(w, a.ed.cam.zoom) is .Some(id) { a.edit_at(id, w) } else { a.add_text(a.snapped(p, mods)) }
+        }
+        .Eraser => {
+            a.ed.begin()
+            a.gesture = .Erase { last: w }
+            a.erase(w, w)
+        }
+        .Hand | .Image => ()
+        t => if t.makes() is .Some(kind) { a.start_element(kind, a.snapped(p, mods)) }
+    }
+}
+
+/// Places the caret when the press lands in the text being edited. Two clicks take a word,
+/// three take all of it.
+priv fn App.click_in_text(mut a: App, t: TextEdit, w: Pt, clicks: u32, mods: ui.Mods) -> bool {
+    let .Some(i) = a.ed.doc.index_of(t.id) else { return false }
+    let e = a.ed.doc.elements[i]
+    let local = w.rotate(e.center(), -e.angle)
+    let area = if e.kind is .Frame { e.title_bounds(a.ed.cam.zoom) } else { e.bounds() }
+    if !area.inflate(4.0 / a.ed.cam.zoom).contains(local) { return false }
+    let edit = t
+    edit.move_to(if e.kind is .Frame { e.text.len() } else { e.caret_at(local) }, mods.shift)
+    if clicks == 2 {
+        let (from, to) = ui.edit_run(std.bytes.of_str(e.text), 0, e.text.len(), edit.caret)
+        edit.anchor = from
+        edit.caret = to
+    }
+    if clicks >= 3 {
+        edit.anchor = 0
+        edit.caret = e.text.len()
+    }
+    a.edit = .Some(edit)
+    true
+}
+
+/// Edits the text of `id` with the caret at the world point `w`.
+priv fn App.edit_at(mut a: App, id: u64, w: Pt) {
+    let .Some(i) = a.ed.doc.index_of(id) else { return }
+    let e = a.ed.doc.elements[i]
+    let at = if e.kind is .Frame { e.text.len() } else { e.caret_at(w.rotate(e.center(), -e.angle)) }
+    a.edit_element(id, at, at)
+}
+
+priv fn App.context_menu(mut a: App, p: Pt) {
+    if a.ed.doc.hit(a.world(p), a.ed.cam.zoom, true) is .Some(id) {
+        if !a.ed.selection.contains(id) { a.ed.select_only(id) }
+    } else if !a.in_selection(p) { a.ed.selection.clear() }
+    a.ed.tool = .Select
+    a.overlay = .Context { x: p.x, y: p.y }
+}
+
+/// Whether `p` is inside the frame around the selection, where a press drags it.
+priv fn App.in_selection(a: App, p: Pt) -> bool {
+    match a.ed.selection_frame() { .Some(f) => f.contains(p), .None => false }
+}
+
+/// The handle under `p`, if the selection shows one.
+pub fn App.handle_at(a: App, p: Pt) -> Option<Handle> {
+    if a.edit.is_some() || a.ed.all_locked() { return .None }
+    if a.ed.selection_frame() is .Some(f) { return f.handle_at(p) }
+    let .Some(i) = a.ed.single() else { return .None }
+    let pts = a.ed.doc.elements[i].world_points()
+    for ix in 0..pts.len() {
+        if a.ed.cam.to_screen(pts[ix]).dist(p) <= HANDLE_GRAB { return .Some(.Point { ix }) }
+    }
+    for (ix, at) in a.ed.doc.elements[i].bend_handles(a.ed.cam.zoom) {
+        if a.ed.cam.to_screen(at).dist(p) <= HANDLE_GRAB { return .Some(.Middle { ix }) }
+    }
+    .None
+}
+
+priv fn App.press_select(mut a: App, p: Pt, clicks: u32, mods: ui.Mods) {
+    let w = a.world(p)
+    let zoom = a.ed.cam.zoom
+    if clicks == 2 {
+        if a.ed.doc.container_at(w, zoom) is .Some(id) { a.edit_at(id, w) } else if a.ed.doc.hit(w, zoom, false).is_none() { a.add_text(w) }
+        return
+    }
+    if a.handle_at(p) is .Some(h) {
+        a.press_handle(h, p)
+        return
+    }
+    let hit = a.ed.doc.hit(w, zoom, false)
+    if hit is .Some(id) && !a.ed.selection.contains(id) {
+        if mods.shift { a.ed.toggle_selected(id) } else { a.ed.select_only(id) }
+    } else if hit is .Some(id) && mods.shift {
+        a.ed.toggle_selected(id)
+        return
+    } else if hit.is_none() && !a.in_selection(p) {
+        if !mods.shift { a.ed.selection.clear() }
+        a.gesture = .Marquee { from: w, base: a.ed.selection.clone() }
+        return
+    }
+    a.start_move(w, mods)
+}
+
+/// Starts dragging the selection without what is locked. Alt or Option leaves the original in
+/// place and drags a copy.
+priv fn App.start_move(mut a: App, w: Pt, mods: ui.Mods) {
+    if a.ed.all_locked() { return }
+    a.ed.begin()
+    if mods.opt { a.ed.duplicate_open(Pt {}) }
+    let free = a.ed.free_ids()
+    if free.is_empty() { return }
+    let .Some(box) = a.ed.doc.extent(free) else { return }
+    let origins: Map<u64, Pt> = Map.new()
+    let others: Vec<Bounds> = []
+    let shown = a.ed.cam.view(a.w, a.h)
+    let frames: Vec<Bounds> = [e.bounds() for e in a.ed.doc.elements if e.kind is .Frame && free.contains(e.id)]
+    for e in a.ed.doc.elements {
+        let own = e.outer_bounds()
+        // A frame carries what lies fully inside it.
+        let carried = free.contains(e.id) || (!e.locked && frames.any({ f => f.encloses(own) }))
+        if carried {
+            origins.insert(e.id, pt(e.x, e.y))
+        } else if !e.kind.has_points() && others.len() < GUIDE_NEIGHBOURS && own.intersects(shown) {
+            others.push(own)
+        }
+    }
+    a.gesture = .Move { from: w, origins, box, others, moved: false }
+}
+
+priv fn App.press_handle(mut a: App, h: Handle, p: Pt) {
+    let w = a.world(p)
+    a.ed.begin()
+    if a.ed.single() is .Some(i) && a.ed.doc.elements[i].kind.is_linear() {
+        let id = a.ed.doc.elements[i].id
+        a.gesture = match h { .Middle { ix } => .Bend { id, ix, from: p }, .Point { ix } => .Point { id, ix }, _ => .None }
+        return
+    }
+    let free = a.ed.free_ids()
+    let before = [e.clone() for e in a.ed.selected() if !e.locked]
+    let single = a.ed.single()
+    let angle: f32 = match single { .Some(i) => a.ed.doc.elements[i].angle, .None => 0.0 }
+    let box: Bounds = match single { .Some(i) => a.ed.doc.elements[i].bounds(), .None => a.ed.doc.extent(free) ?? Bounds {} }
+    let c = box.center()
+    if h is .Rotate {
+        a.gesture = .Rotate { center: c, start: bearing(c, w), before }
+        return
+    }
+    let at = h.anchor()
+    a.gesture = .Resize { handle: h, grab: box.at(at.x, at.y).rotate(c, angle).sub(w), box, angle, before }
+}
+
+priv fn bearing(center: Pt, p: Pt) -> f32 { std.f32.atan2(p.y - center.y, p.x - center.x) }
+
+/// Adds a new element at `at` that grows with the drag.
+priv fn App.start_element(mut a: App, kind: ElementKind, at: Pt) {
+    a.ed.begin()
+    a.ed.selection.clear()
+    let look = a.ed.look
+    if kind.is_shape() || kind is .StickyNote { look.text_align = .Center }
+    if kind is .Line {
+        look.start_head = .None
+        look.end_head = .None
+    }
+    let e = Element { kind, x: at.x, y: at.y, look }
+    if kind.has_points() { e.points = if kind is .Freedraw { [Pt {}] } else { [Pt {}, Pt {}] } }
+    if kind is .Arrow { e.start_binding = a.ed.doc.bind_target(at, 0) }
+    let id = a.ed.doc.add(e)
+    a.gesture = if kind is .Freedraw { .Draw { id } } else { .Create { id, from: at } }
+}
+
+pub fn App.pointer_move(mut a: App, p: Pt, mods: ui.Mods) {
+    a.pointer = p
+    let w = a.world(p)
+    // Take the gesture out while it works on the document, then put it back.
+    let g = std.mem.replace(mut a.gesture, .None)
+    match g {
+        .None => a.cursor = a.cursor_at(p)
+        .Pan { from: start, cam } => {
+            a.ed.cam = cam
+            a.ed.cam.pan(start.x - p.x, start.y - p.y)
+        }
+        .Marquee { from: start, base } => {
+            let m = Bounds.between(start, w)
+            let picked = base.clone()
+            for e in a.ed.doc.elements { if !e.locked && e.in_marquee(m) { let _ = picked.insert(e.id) } }
+            a.ed.selection = a.ed.doc.with_groups(picked)
+        }
+        .Create { id, from: start } => a.grow_element(id, start, a.snapped(p, mods), mods)
+        .Draw { id } => if a.ed.doc.index_of(id) is .Some(i) {
+            let pts = a.ed.doc.elements[i].world_points()
+            if pts[pts.len() - 1].dist(w) >= DRAW_STEP / a.ed.cam.zoom {
+                pts.push(w)
+                a.ed.doc.elements[i].set_world_points(pts)
+            }
+        }
+        .Move { from: start, origins, box, others, moved } => {
+            if !moved && start.dist(w) * a.ed.cam.zoom < DRAG_SLOP {
+                a.gesture = g
+                return
+            }
+            a.drag_selection(start, w, origins, box, others, mods)
+            a.gesture = .Move { from: start, origins: origins.clone(), box, others: others.clone(), moved: true }
+            return
+        }
+        .Resize { handle, grab, box, angle, before } => {
+            let to = w.add(grab)
+            if a.ed.prefs.snap_to_grid && angle == 0.0 && !mods.cmd { to = snap_to_grid(to) }
+            // Text scales as a whole. Several elements keep their shape when one of them is turned or is text.
+            if before.len() == 1 && before[0].kind is .Text && handle is .E | .W {
+                a.wrap_text(before[0], handle, resize_bounds(box, angle, handle, to, false))
+                a.gesture = .Resize { handle, grab, box, angle, before: before.clone() }
+                return
+            }
+            let rigid = before[0].kind is .Text || (before.len() > 1 && before.any({ e => e.angle != 0.0 || e.kind is .Text }))
+            let keep = rigid || (mods.shift != (before[0].kind is .Image && handle.is_corner()))
+            a.resize_elements(before, box, resize_bounds(box, angle, handle, to, keep))
+        }
+        .Rotate { center, start, before } => a.rotate_elements(before, center, bearing(center, w) - start, mods.shift)
+        .Point { id, ix } => a.drag_point(id, ix, p, mods)
+        .Bend { id, ix, from: start } => if start.dist(p) > BEND_SLOP {
+            a.add_bend(id, ix, p, mods)
+            a.gesture = .Point { id, ix: ix + 1 }
+            return
+        }
+        .Path { id } => a.stretch_path(id, p, mods)
+        .Erase { last } => {
+            a.erase(last, w)
+            a.gesture = .Erase { last: w }
+            return
+        }
+    }
+    a.gesture = g
+}
+
+/// Shapes the element being created so it spans the drag.
+priv fn App.grow_element(mut a: App, id: u64, from: Pt, to: Pt, mods: ui.Mods) {
+    let .Some(i) = a.ed.doc.index_of(id) else { return }
+    let kind = a.ed.doc.elements[i].kind
+    if !kind.is_linear() {
+        let end = if mods.shift { constrain_square(from, to) } else { to }
+        // Alt or Option grows from the center.
+        let start = if mods.opt { from.sub(end.sub(from)) } else { from }
+        a.ed.doc.elements[i].set_bounds(Bounds.between(start, end))
+        return
+    }
+    let end = if mods.shift { constrain_angle(from, to) } else { to }
+    a.ed.doc.elements[i].set_world_points([from, end])
+    if kind is .Arrow {
+        a.bind_hint = if mods.cmd { .None } else { a.ed.doc.bind_target(end, id) }
+        // An arrow does not point from a shape to itself.
+        if a.bind_hint == a.ed.doc.elements[i].start_binding { a.bind_hint = .None }
+        a.ed.doc.elements[i].end_binding = a.bind_hint
+    }
+    a.reroute_one(id)
+}
+
+/// Puts the ends of line `id` back onto the shapes they are attached to.
+pub fn App.reroute_one(mut a: App, id: u64) {
+    let own: Set<u64> = Set.new()
+    let _ = own.insert(id)
+    a.ed.doc.reroute(own)
+}
+
+/// Sets the width where the lines of a text wrap. The other side of the text stays in place.
+priv fn App.wrap_text(mut a: App, old: Element, handle: Handle, to: Bounds) {
+    let .Some(i) = a.ed.doc.index_of(old.id) else { return }
+    let e = old.clone()
+    let width = std.f32.max(to.w, old.look.font_size * 2.0)
+    if handle is .W { e.x = old.bounds().right() - width }
+    e.w = width
+    e.wrap_width = width
+    e.fit_text()
+    a.ed.doc.elements[i] = e
+    a.reroute_one(old.id)
+}
+
+priv fn App.drag_selection(mut a: App, from: Pt, to: Pt, origins: Map<u64, Pt>, box: Bounds, others: Vec<Bounds>, mods: ui.Mods) {
+    let by = to.sub(from)
+    if mods.shift { by = if by.x.abs() > by.y.abs() { pt(by.x, 0.0) } else { pt(0.0, by.y) } }
+    a.guides = []
+    if a.ed.prefs.snap_to_grid && !mods.cmd {
+        by = snap_to_grid(pt(box.x + by.x, box.y + by.y)).sub(pt(box.x, box.y))
+    } else if a.ed.prefs.smart_guides && !mods.cmd && !mods.shift {
+        let at = Bounds { x: box.x + by.x, y: box.y + by.y, w: box.w, h: box.h }
+        let fit = align_to(at, others, GUIDE_REACH / a.ed.cam.zoom)
+        by = pt(by.x + fit.dx, by.y + fit.dy)
+        a.guides = fit.guides
+    }
+    for e in mut a.ed.doc.elements {
+        let .Some(o) = origins.lookup(e.id) else { continue }
+        e.x = o.x + by.x
+        e.y = o.y + by.y
+        if !e.kind.is_linear() { continue }
+        // A line dragged on its own lets go of shapes that stay behind.
+        if !carried_along(e.start_binding, origins) && !carried_along(e.end_binding, origins) {
+            e.start_binding = .None
+            e.end_binding = .None
+        }
+    }
+    let moved: Set<u64> = Set.new()
+    origins.for_each { id, _at => { let _ = moved.insert(id) } }
+    a.ed.doc.reroute_moved(moved)
+}
+
+priv fn carried_along(bound: Option<u64>, moving: Map<u64, Pt>) -> bool {
+    match bound { .Some(id) => moving.contains(id), .None => false }
+}
+
+priv fn App.resize_elements(mut a: App, before: Vec<Element>, from: Bounds, to: Bounds) {
+    for old in before {
+        let .Some(i) = a.ed.doc.index_of(old.id) else { continue }
+        let e = old.clone()
+        e.scale_with(from, to)
+        e.fit_text()
+        a.ed.doc.elements[i] = e
+    }
+    a.ed.doc.reroute(ids_of(before))
+}
+
+priv fn ids_of(elements: [Element]) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for e in elements { let _ = out.insert(e.id) }
+    out
+}
+
+priv fn App.rotate_elements(mut a: App, before: Vec<Element>, center: Pt, by: f32, steps: bool) {
+    let turn = by
+    if steps { turn = if before.len() == 1 { snap_angle(before[0].angle + by) - before[0].angle } else { snap_angle(by) } }
+    for old in before {
+        let .Some(i) = a.ed.doc.index_of(old.id) else { continue }
+        let e = old.clone()
+        if e.kind.is_linear() {
+            e.set_world_points([p.rotate(center, turn) for p in old.world_points()])
+        } else {
+            let c = old.center().rotate(center, turn)
+            e.x = c.x - e.w / 2.0
+            e.y = c.y - e.h / 2.0
+            if e.kind.can_rotate() { e.angle = std.f32.rem_euclid(old.angle + turn, std.f32.TAU) }
+        }
+        a.ed.doc.elements[i] = e
+    }
+    a.ed.doc.reroute(ids_of(before))
+}
+
+priv fn App.drag_point(mut a: App, id: u64, ix: u64, p: Pt, mods: ui.Mods) {
+    let .Some(i) = a.ed.doc.index_of(id) else { return }
+    let pts = a.ed.doc.elements[i].world_points()
+    let last = pts.len() - 1
+    let to = a.snapped(p, mods)
+    if mods.shift { to = constrain_angle(pts[if ix == 0 { 1 } else { ix - 1 }], to) }
+    pts[ix] = to
+    a.ed.doc.elements[i].set_world_points(pts)
+    if a.ed.doc.elements[i].kind is .Arrow && (ix == 0 || ix == last) {
+        a.bind_hint = if mods.cmd { .None } else { a.ed.doc.bind_target(to, id) }
+        let far = if ix == 0 { a.ed.doc.elements[i].end_binding } else { a.ed.doc.elements[i].start_binding }
+        if a.bind_hint == far { a.bind_hint = .None }
+        if ix == 0 { a.ed.doc.elements[i].start_binding = a.bind_hint } else { a.ed.doc.elements[i].end_binding = a.bind_hint }
+    }
+    a.reroute_one(id)
+}
+
+/// Marks everything the eraser passes over between two world points.
+priv fn App.erase(mut a: App, from: Pt, to: Pt) {
+    let zoom = a.ed.cam.zoom
+    let steps = std.f32.ceil(from.dist(to) * zoom / 5.0).to_u64() + 1
+    let hit: Set<u64> = Set.new()
+    for k in 0..steps {
+        let p = from.lerp(to, (k + 1).to_f32() / steps.to_f32())
+        for e in a.ed.doc.elements { if !e.locked && !e.erasing && e.hit(p, zoom) { let _ = hit.insert(e.id) } }
+    }
+    if hit.is_empty() { return }
+    let all = a.ed.doc.with_groups(hit)
+    for e in mut a.ed.doc.elements { if !e.locked && all.contains(e.id) { e.erasing = true } }
+}
+
+pub fn App.pointer_up(mut a: App, p: Pt, mods: ui.Mods) {
+    if a.gesture is .None { return }
+    a.pointer_move(p, mods)
+    // Letting go does not end a line that is drawn press by press.
+    if a.gesture is .Path { .. } { return }
+    let g = std.mem.replace(mut a.gesture, .None)
+    a.guides = []
+    a.bind_hint = .None
+    match g {
+        .None | .Marquee { .. } => ()
+        // Without a reliable key-up on every host, one press of the space bar pans once there.
+        .Pan { .. } => if !a.mac { a.space_held = false }
+        .Create { id, .. } => a.finish_element(id)
+        .Draw { id } => {
+            if a.ed.doc.index_of(id) is .Some(i) {
+                let smooth = simplify(a.ed.doc.elements[i].world_points(), 0.6 / a.ed.cam.zoom)
+                a.ed.doc.elements[i].set_world_points(smooth)
+            }
+            a.ed.commit()
+        }
+        .Move { from: start, moved, .. } => if moved { a.ed.commit() } else { a.click(start, mods) }
+        .Resize { .. } | .Rotate { .. } | .Point { .. } => a.ed.commit()
+        // The press never moved, so the line stays as it was.
+        .Bend { .. } | .Path { .. } => a.ed.rollback()
+        .Erase { .. } => {
+            let gone: Set<u64> = Set.new()
+            for e in a.ed.doc.elements { if e.erasing { let _ = gone.insert(e.id) } }
+            a.ed.doc.remove_all(gone)
+            a.ed.commit()
+        }
+    }
+    a.cursor = a.cursor_at(p)
+}
+
+/// Ends a press on the selection that never became a drag: it picks what is under the pointer.
+priv fn App.click(mut a: App, w: Pt, mods: ui.Mods) {
+    a.ed.rollback()
+    if mods.shift { return }
+    if a.ed.doc.hit(w, a.ed.cam.zoom, false) is .Some(id) { a.ed.select_only(id) } else { a.ed.selection.clear() }
+}
+
+/// Ends a drag that made an element. A press without a drag makes a note of the usual size,
+/// starts a line that grows press by press, and makes nothing for the other tools.
+priv fn App.finish_element(mut a: App, id: u64) {
+    let .Some(i) = a.ed.doc.index_of(id) else { return }
+    let e = a.ed.doc.elements[i]
+    let kind = e.kind
+    if std.f32.max(e.w, e.h) * a.ed.cam.zoom < DRAG_SLOP {
+        if kind.is_linear() {
+            a.gesture = .Path { id }
+            return
+        }
+        if !(kind is .StickyNote) {
+            a.ed.rollback()
+            return
+        }
+        a.ed.doc.elements[i].set_bounds(Bounds { x: e.x - NOTE_SIZE / 2.0, y: e.y - NOTE_SIZE / 2.0, w: NOTE_SIZE, h: NOTE_SIZE })
+    }
+    a.ed.select_only(id)
+    let tool = a.ed.tool
+    if kind is .StickyNote { a.edit_element(id, 0, 0) } else { a.ed.commit() }
+    a.ed.tool = if a.ed.tool_locked { tool } else { .Select }
+}
+
+/// Drops the gesture in progress and what it changed.
+pub fn App.cancel_gesture(mut a: App) {
+    if a.gesture is .None { return }
+    if !(a.gesture is .Pan { .. } | .Marquee { .. }) { a.ed.rollback() }
+    a.gesture = .None
+    a.guides = []
+    a.bind_hint = .None
+}
+
+/// Scrolls the board, or zooms to the pointer while Cmd, Ctrl or Alt is down.
+pub fn App.wheel(mut a: App, p: Pt, dx: f32, dy: f32, mods: ui.Mods) {
+    if mods.cmd || mods.ctrl || mods.opt {
+        let k = std.f32.clamp(std.f32.exp(-dy * 0.004), 0.7, 1.4)
+        a.ed.cam.zoom_to(a.ed.cam.zoom * k, p)
+        return
+    }
+    if mods.shift && dx == 0.0 { a.ed.cam.pan(dy, 0.0) } else { a.ed.cam.pan(dx, dy) }
+}
+
+/// Zooms to the pointer with a pinch. A window over the board keeps the board still, as it does for the wheel.
+pub fn App.pinch(mut a: App, p: Pt, delta: f32) {
+    if !(a.overlay is .None) { return }
+    a.ed.cam.zoom_to(a.ed.cam.zoom * std.f32.clamp(std.f32.exp(delta), 0.5, 2.0), p)
+}
+
+/// What the pointer shows over `p` while nothing is pressed.
+pub fn App.cursor_at(a: App, p: Pt) -> Cursor {
+    if a.space_held || a.ed.tool is .Hand { return .Grab }
+    if a.ed.tool is .Text { return .Text }
+    if !(a.ed.tool is .Select) { return .Crosshair }
+    let w = a.world(p)
+    if a.edit is .Some(t) && a.ed.doc.index_of(t.id) is .Some(i) && a.ed.doc.elements[i].bounds().contains(w) { return .Text }
+    if a.handle_at(p) is .Some(h) {
+        return match h {
+            .E | .W => .ResizeEW
+            .N | .S => .ResizeNS
+            .NW | .NE | .SE | .SW => .ResizeDiagonal
+            .Rotate => .Rotate
+            .Point { .. } | .Middle { .. } => .Move
+        }
+    }
+    if a.in_selection(p) || a.ed.doc.hit(w, a.ed.cam.zoom, false).is_some() { .Move } else { .Default }
+}

@@ -1,0 +1,811 @@
+/// Plane geometry of the board: points, boxes, element outlines, hit tests, handles, snapping and
+/// arrow attachment. World units throughout unless a name says `screen`.
+namespace blood_draw
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Pt { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub fn pt(x: f32, y: f32) -> Pt { Pt { x, y } }
+
+pub fn Pt.add(a: Pt, b: Pt) -> Pt { pt(a.x + b.x, a.y + b.y) }
+
+pub fn Pt.sub(a: Pt, b: Pt) -> Pt { pt(a.x - b.x, a.y - b.y) }
+
+pub fn Pt.times(a: Pt, k: f32) -> Pt { pt(a.x * k, a.y * k) }
+
+pub fn Pt.lerp(a: Pt, b: Pt, t: f32) -> Pt { pt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t) }
+
+pub fn Pt.length(a: Pt) -> f32 { std.f32.hypot(a.x, a.y) }
+
+pub fn Pt.dist(a: Pt, b: Pt) -> f32 { std.f32.hypot(a.x - b.x, a.y - b.y) }
+
+/// `a` scaled to length one, or a unit step right when it has no direction.
+pub fn Pt.unit(a: Pt) -> Pt {
+    let n = a.length()
+    if n < 0.0001 { pt(1.0, 0.0) } else { pt(a.x / n, a.y / n) }
+}
+
+/// `a` turned a quarter clockwise on screen.
+pub fn Pt.normal(a: Pt) -> Pt { pt(-a.y, a.x) }
+
+/// `p` turned around `center` by `rad`, clockwise on screen.
+pub fn Pt.rotate(p: Pt, center: Pt, rad: f32) -> Pt {
+    if rad == 0.0 { return p }
+    let (s, c) = std.f32.sin_cos(rad)
+    let d = p.sub(center)
+    pt(center.x + d.x * c - d.y * s, center.y + d.x * s + d.y * c)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bounds { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub fn Bounds.right(b: Bounds) -> f32 { b.x + b.w }
+
+pub fn Bounds.bottom(b: Bounds) -> f32 { b.y + b.h }
+
+pub fn Bounds.center(b: Bounds) -> Pt { pt(b.x + b.w / 2.0, b.y + b.h / 2.0) }
+
+/// The point at the fractions `fx`, `fy` of the box.
+pub fn Bounds.at(b: Bounds, fx: f32, fy: f32) -> Pt { pt(b.x + b.w * fx, b.y + b.h * fy) }
+
+pub fn Bounds.between(a: Pt, b: Pt) -> Bounds {
+    Bounds { x: std.f32.min(a.x, b.x), y: std.f32.min(a.y, b.y), w: (a.x - b.x).abs(), h: (a.y - b.y).abs() }
+}
+
+pub fn Bounds.around(pts: [Pt]) -> Bounds {
+    if pts.len() == 0 { return Bounds {} }
+    let lo = pts[0]
+    let hi = pts[0]
+    for p in pts {
+        lo = pt(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y))
+        hi = pt(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y))
+    }
+    Bounds.between(lo, hi)
+}
+
+pub fn Bounds.contains(b: Bounds, p: Pt) -> bool {
+    p.x >= b.x && p.x <= b.right() && p.y >= b.y && p.y <= b.bottom()
+}
+
+pub fn Bounds.encloses(b: Bounds, o: Bounds) -> bool {
+    o.x >= b.x && o.y >= b.y && o.right() <= b.right() && o.bottom() <= b.bottom()
+}
+
+pub fn Bounds.intersects(a: Bounds, b: Bounds) -> bool {
+    a.x <= b.right() && b.x <= a.right() && a.y <= b.bottom() && b.y <= a.bottom()
+}
+
+pub fn Bounds.inflate(b: Bounds, by: f32) -> Bounds {
+    Bounds { x: b.x - by, y: b.y - by, w: b.w + 2.0 * by, h: b.h + 2.0 * by }
+}
+
+pub fn Bounds.union(a: Bounds, b: Bounds) -> Bounds {
+    let x = std.f32.min(a.x, b.x)
+    let y = std.f32.min(a.y, b.y)
+    Bounds { x, y, w: std.f32.max(a.right(), b.right()) - x, h: std.f32.max(a.bottom(), b.bottom()) - y }
+}
+
+/// The corners clockwise from the top left, turned around the center by `angle`.
+pub fn Bounds.corners(b: Bounds, angle: f32) -> [Pt; 4] {
+    let c = b.center()
+    [
+        b.at(0.0, 0.0).rotate(c, angle),
+        b.at(1.0, 0.0).rotate(c, angle),
+        b.at(1.0, 1.0).rotate(c, angle),
+        b.at(0.0, 1.0).rotate(c, angle),
+    ]
+}
+
+/// The box around `b` after it turns by `angle`.
+pub fn Bounds.rotated(b: Bounds, angle: f32) -> Bounds {
+    if angle == 0.0 { return b }
+    let c = b.corners(angle)
+    Bounds.around(c)
+}
+
+/// One piece of a path: a line from `a` to `b`, or a quadratic curve that bends toward `c`.
+@derive(Copy, Eq, Show)
+pub struct Seg { pub a: Pt, pub c: Pt, pub b: Pt, pub curved: bool = false }
+
+pub fn Seg.line(a: Pt, b: Pt) -> Seg { Seg { a, c: a.lerp(b, 0.5), b } }
+
+pub fn Seg.curve(a: Pt, c: Pt, b: Pt) -> Seg { Seg { a, c, b, curved: true } }
+
+pub fn Seg.at(s: Seg, t: f32) -> Pt { s.a.lerp(s.c, t).lerp(s.c.lerp(s.b, t), t) }
+
+/// The piece of the segment between two of its parameters.
+pub fn Seg.part(s: Seg, from: f32, to: f32) -> Seg {
+    let a = s.at(from)
+    let b = s.at(to)
+    if !s.curved { return Seg.line(a, b) }
+    Seg.curve(a, s.a.lerp(s.c, from).lerp(s.c.lerp(s.b, from), to), b)
+}
+
+pub fn Seg.rotate(s: Seg, center: Pt, rad: f32) -> Seg {
+    if rad == 0.0 { return s }
+    Seg { a: s.a.rotate(center, rad), c: s.c.rotate(center, rad), b: s.b.rotate(center, rad), curved: s.curved }
+}
+
+pub const CURVE_STEPS: u64 = 6
+
+/// The path as straight pieces. A closed path ends where it starts.
+pub fn flatten(path: [Seg]) -> Vec<Pt> {
+    let out: Vec<Pt> = []
+    for i in 0..path.len() {
+        let s = path[i]
+        if i == 0 { out.push(s.a) }
+        if s.curved {
+            for k in 1..CURVE_STEPS { out.push(s.at(k.to_f32() / CURVE_STEPS.to_f32())) }
+        }
+        out.push(s.b)
+    }
+    out
+}
+
+/// Steps in which a piece is searched for where it enters and leaves a box.
+priv const CUT_STEPS: u64 = 24
+
+/// The parts of `path` outside `hole`, in order.
+pub fn cut_out(path: [Seg], hole: Bounds) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for s in path {
+        if !Bounds.around([s.a, s.c, s.b]).intersects(hole) {
+            out.push(s)
+            continue
+        }
+        let from: f32 = 0.0
+        let inside = hole.contains(s.a)
+        for k in 1..=CUT_STEPS {
+            let t = k.to_f32() / CUT_STEPS.to_f32()
+            if hole.contains(s.at(t)) == inside { continue }
+            // The edge lies in this step. Halving it finds the place.
+            let (lo, hi) = ((k - 1).to_f32() / CUT_STEPS.to_f32(), t)
+            for _ in 0..12 {
+                let mid = (lo + hi) / 2.0
+                if hole.contains(s.at(mid)) == inside { lo = mid } else { hi = mid }
+            }
+            if !inside && hi > from { out.push(s.part(from, hi)) }
+            from = hi
+            inside = !inside
+        }
+        if !inside && from < 1.0 { out.push(s.part(from, 1.0)) }
+    }
+    out
+}
+
+/// Twice the signed area of the corner `a`, `b`, `c`: positive when it turns clockwise on screen.
+priv fn turn(a: Pt, b: Pt, c: Pt) -> f32 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+/// Cuts a closed outline into triangles of corner indexes. Bays in the outline stay open.
+pub fn triangulate(poly: [Pt]) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let left: Vec<u64> = []
+    for i in 0..poly.len() { if left.is_empty() || poly[i].dist(poly[left[left.len() - 1]]) > 0.001 { left.push(i) } }
+    while left.len() > 1 && poly[left[0]].dist(poly[left[left.len() - 1]]) <= 0.001 { let _ = left.try_remove(left.len() - 1) }
+    let area: f32 = 0.0
+    for k in 1..std.num.max(left.len(), 1) - 1 { area += turn(poly[left[0]], poly[left[k]], poly[left[k + 1]]) }
+    let side: f32 = if area < 0.0 { -1.0 } else { 1.0 }
+    while left.len() > 3 {
+        let n = left.len()
+        let found: Option<u64> = .None
+        for k in 0..n {
+            let (a, b, c) = (poly[left[(k + n - 1) % n]], poly[left[k]], poly[left[(k + 1) % n]])
+            if turn(a, b, c) * side <= 0.0 { continue }
+            let free = true
+            for m in 2..n - 1 {
+                let p = poly[left[(k + m) % n]]
+                if turn(a, b, p) * side > 0.0 && turn(b, c, p) * side > 0.0 && turn(c, a, p) * side > 0.0 { free = false }
+            }
+            if free {
+                found = .Some(k)
+                break
+            }
+        }
+        // An outline that crosses itself can run out of ears; any corner then goes on.
+        let k = found ?? 0
+        out.push((left[(k + n - 1) % n], left[k], left[(k + 1) % n]))
+        let _ = left.try_remove(k)
+    }
+    if left.len() == 3 { out.push((left[0], left[1], left[2])) }
+    out
+}
+
+pub const CORNER_RADIUS_MAX: f32 = 32.0
+priv const ELLIPSE_STEPS: u64 = 12
+
+/// The radius of a rounded corner on a box this size.
+pub fn corner_radius(w: f32, h: f32) -> f32 {
+    std.f32.min(std.f32.min(w.abs(), h.abs()) * 0.25, CORNER_RADIUS_MAX)
+}
+
+/// Joins `corners` into a closed path and cuts every corner `radius` before it with a curve.
+priv fn rounded_polygon(corners: [Pt], radius: f32) -> Vec<Seg> {
+    let n = corners.len()
+    let out: Vec<Seg> = []
+    for i in 0..n {
+        let p = corners[i]
+        let next = corners[(i + 1) % n]
+        if radius <= 0.0 {
+            out.push(Seg.line(p, next))
+            continue
+        }
+        let after = corners[(i + 2) % n]
+        let step = next.sub(p).unit().times(radius)
+        let turn = after.sub(next).unit().times(radius)
+        out.push(Seg.line(p.add(step), next.sub(step)))
+        out.push(Seg.curve(next.sub(step), next, next.add(turn)))
+    }
+    out
+}
+
+/// A box with circular corners, as the window rounds an image. Each corner is two curves, which
+/// stay within a thousandth of the circle; the single curve of a drawn shape runs further out.
+pub fn round_box(b: Bounds, r: f32) -> Vec<Seg> {
+    let corners = b.corners(0.0)
+    if r <= 0.0 { return [Seg.line(corners[i], corners[(i + 1) % 4]) for i in 0..4] }
+    let out: Vec<Seg> = []
+    // Where the tangents at 0 and 45 degrees meet.
+    let k = std.f32.tan(std.f32.PI / 8.0) * r
+    for i in 0..4 {
+        let next = corners[(i + 1) % 4]
+        let along = next.sub(corners[i]).unit()
+        let turn = corners[(i + 2) % 4].sub(next).unit()
+        let from = next.sub(along.times(r))
+        let to = next.add(turn.times(r))
+        let mid = from.add(turn.times(r)).add(along.sub(turn).unit().times(r))
+        out.push(Seg.line(corners[i].add(along.times(r)), from))
+        out.push(Seg.curve(from, from.add(along.times(k)), mid))
+        out.push(Seg.curve(mid, to.sub(turn.times(k)), to))
+    }
+    out
+}
+
+/// Control points whose midpoint curve is the ellipse inside `b`.
+pub fn ellipse_controls(b: Bounds) -> Vec<Pt> {
+    let c = b.center()
+    let step = std.f32.TAU / ELLIPSE_STEPS.to_f32()
+    let reach = 1.0 / std.f32.cos(step / 2.0)
+    let out: Vec<Pt> = []
+    for i in 0..ELLIPSE_STEPS {
+        let (s, k) = std.f32.sin_cos(step * i.to_f32())
+        out.push(pt(c.x + b.w / 2.0 * reach * k, c.y + b.h / 2.0 * reach * s))
+    }
+    out
+}
+
+/// The closed curve through the midpoints of the polygon `ctrl`.
+pub fn closed_curve(ctrl: [Pt]) -> Vec<Seg> {
+    let n = ctrl.len()
+    let out: Vec<Seg> = []
+    for i in 0..n {
+        let before = ctrl[(i + n - 1) % n]
+        let after = ctrl[(i + 1) % n]
+        out.push(Seg.curve(before.lerp(ctrl[i], 0.5), ctrl[i], ctrl[i].lerp(after, 0.5)))
+    }
+    out
+}
+
+/// A smooth path that starts and ends on the outer points and is pulled toward the inner ones.
+pub fn midpoint_curve(pts: [Pt]) -> Vec<Seg> {
+    let n = pts.len()
+    if n == 0 { return [] }
+    if n == 1 { return [Seg.line(pts[0], pts[0])] }
+    if n == 2 { return [Seg.line(pts[0], pts[1])] }
+    let out: Vec<Seg> = []
+    let from = pts[0]
+    for i in 1..n - 1 {
+        let to = if i == n - 2 { pts[n - 1] } else { pts[i].lerp(pts[i + 1], 0.5) }
+        out.push(Seg.curve(from, pts[i], to))
+        from = to
+    }
+    out
+}
+
+/// A smooth Catmull-Rom path through every point, two quadratic curves per span.
+pub fn through_curve(pts: [Pt]) -> Vec<Seg> {
+    let n = pts.len()
+    if n < 3 { return midpoint_curve(pts) }
+    let out: Vec<Seg> = []
+    for i in 0..n - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        if a.dist(b) < 0.001 {
+            // Two points in one place would swing the curve past them and back.
+            for _ in 0..2 { out.push(Seg.curve(a, a, b)) }
+            continue
+        }
+        let before = if i == 0 { a } else { pts[i - 1] }
+        let after = if i + 2 < n { pts[i + 2] } else { b }
+        let c1 = a.add(b.sub(before).times(1.0 / 6.0))
+        let c2 = b.sub(after.sub(a).times(1.0 / 6.0))
+        let left = a.lerp(c1, 0.75)
+        let right = b.lerp(c2, 0.75)
+        let mid = left.lerp(right, 0.5)
+        out.push(Seg.curve(a, left, mid))
+        out.push(Seg.curve(mid, right, b))
+    }
+    out
+}
+
+/// The exact path of the element before rotation. Text has none.
+pub fn Element.path(e: Element) -> Vec<Seg> {
+    let b = e.bounds()
+    let r = if e.look.edges is .Round { corner_radius(e.w, e.h) } else { 0.0 }
+    match e.kind {
+        .Rectangle => {
+            let c = b.corners(0.0)
+            rounded_polygon(c, r)
+        }
+        .Diamond => {
+            let c = [b.at(0.5, 0.0), b.at(1.0, 0.5), b.at(0.5, 1.0), b.at(0.0, 0.5)]
+            rounded_polygon(c, r * 0.8)
+        }
+        .Ellipse => closed_curve(ellipse_controls(b))
+        .Image => round_box(b, e.image_radius())
+        .StickyNote | .Frame => {
+            let c = b.corners(0.0)
+            rounded_polygon(c, 0.0)
+        }
+        .Arrow | .Line => {
+            let p = e.world_points()
+            if e.look.edges is .Round { return through_curve(p) }
+            [Seg.line(p[i], p[i + 1]) for i in 0..std.num.max(p.len(), 1) - 1]
+        }
+        .Freedraw => midpoint_curve(e.world_points())
+        .Text => []
+    }
+}
+
+/// The path as points, turned into its place in the world.
+pub fn Element.outline(e: Element) -> Vec<Pt> {
+    let c = e.center()
+    [p.rotate(c, e.angle) for p in flatten(e.path())]
+}
+
+/// The world box the element covers after rotation, with the label of a line.
+pub fn Element.outer_bounds(e: Element) -> Bounds {
+    let b = e.bounds().rotated(e.angle)
+    match e.label_gap() { .Some(l) => b.union(l), .None => b }
+}
+
+/// Where a new bend can be pulled out of a line: the middle of each of its pieces.
+pub fn Element.bend_points(e: Element) -> Vec<Pt> {
+    let p = e.world_points()
+    if p.len() < 2 { return [] }
+    if e.look.edges is .Round && p.len() > 2 {
+        // A smooth path has two curves per piece, which meet in its middle.
+        let path = e.path()
+        return [path[2 * i].b for i in 0..p.len() - 1]
+    }
+    [p[i].lerp(p[i + 1], 0.5) for i in 0..p.len() - 1]
+}
+
+/// Screen points a piece of a line must have to show a bend handle between its ends.
+priv const BEND_ROOM: f32 = 30.0
+
+/// The bend handles of a line at `zoom`: the piece each one bends and its place. One that would
+/// lie under the label moves toward the start of its piece.
+pub fn Element.bend_handles(e: Element, zoom: f32) -> Vec<(u64, Pt)> {
+    let p = e.world_points()
+    let mids = e.bend_points()
+    let gap = e.label_gap()
+    let path = e.path()
+    let out: Vec<(u64, Pt)> = []
+    for i in 0..mids.len() {
+        if p[i].dist(p[i + 1]) * zoom < BEND_ROOM { continue }
+        let at = mids[i]
+        if gap is .Some(g) && g.contains(at) { at = if path.len() == mids.len() { path[i].at(0.2) } else { path[2 * i].at(0.4) } }
+        out.push((i, at))
+    }
+    out
+}
+
+pub fn dist_to_segment(p: Pt, a: Pt, b: Pt) -> f32 {
+    let d = b.sub(a)
+    let len2 = d.x * d.x + d.y * d.y
+    if len2 <= 0.0 { return p.dist(a) }
+    let t = std.f32.clamp(((p.x - a.x) * d.x + (p.y - a.y) * d.y) / len2, 0.0, 1.0)
+    p.dist(a.lerp(b, t))
+}
+
+pub fn dist_to_polyline(p: Pt, line: [Pt]) -> f32 {
+    if line.len() == 1 { return p.dist(line[0]) }
+    let best = std.f32.INFINITY
+    for i in 1..line.len() { best = std.f32.min(best, dist_to_segment(p, line[i - 1], line[i])) }
+    best
+}
+
+pub fn in_polygon(p: Pt, poly: [Pt]) -> bool {
+    let inside = false
+    let n = poly.len()
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { inside = !inside }
+    }
+    inside
+}
+
+/// How close, in screen points, the pointer must come to a line to hit it.
+pub const HIT_SLOP: f32 = 8.0
+/// Frame titles keep this size on screen at every zoom.
+pub const FRAME_TITLE_PT: f32 = 13.0
+
+/// Where a frame's title sits, above its top left corner.
+pub fn Element.title_bounds(e: Element, zoom: f32) -> Bounds {
+    let size = FRAME_TITLE_PT / zoom
+    let w = text_width(e.frame_title(), .Normal, size)
+    Bounds { x: e.x, y: e.y - size * 1.9, w: std.f32.max(w, size * 2.0), h: size * LINE_HEIGHT }
+}
+
+pub fn Element.frame_title(e: Element) -> str { if e.text.is_empty() { "Frame" } else { e.text.clone() } }
+
+/// Whether the world point `p` touches what the element paints.
+pub fn Element.hit(e: Element, p: Pt, zoom: f32) -> bool {
+    let slop = std.f32.max(HIT_SLOP / zoom, e.look.stroke_width.px() / 2.0)
+    if e.kind is .Frame && e.title_bounds(zoom).contains(p) { return true }
+    if !e.outer_bounds().inflate(slop).contains(p) { return false }
+    let local = p.rotate(e.center(), -e.angle)
+    if e.kind is .Text | .StickyNote | .Image { return e.bounds().contains(local) }
+    let line = flatten(e.path())
+    if dist_to_polyline(local, line) <= slop { return true }
+    if e.label_gap() is .Some(l) && l.contains(local) { return true }
+    if e.is_filled() && in_polygon(local, line) { return true }
+    if !e.kind.is_shape() { return false }
+    !e.text.is_empty() && e.text_block().contains(local)
+}
+
+/// The top-most element under `p`.
+pub fn Doc.hit(d: Doc, p: Pt, zoom: f32, with_locked: bool) -> Option<u64> {
+    let i = d.elements.len()
+    while i > 0 {
+        i -= 1
+        if (with_locked || !d.elements[i].locked) && d.elements[i].hit(p, zoom) { return .Some(d.elements[i].id) }
+    }
+    .None
+}
+
+/// The top-most element whose inside contains `p`, filled or not. Double-click edits its text.
+pub fn Doc.container_at(d: Doc, p: Pt, zoom: f32) -> Option<u64> {
+    let i = d.elements.len()
+    while i > 0 {
+        i -= 1
+        let e = d.elements[i]
+        if e.locked { continue }
+        let inside = e.kind.is_shape() && in_polygon(p, e.outline())
+        if inside || (e.kind.has_text() && e.hit(p, zoom)) { return .Some(e.id) }
+    }
+    .None
+}
+
+/// Elements a selection rectangle catches: those it encloses or whose outline it crosses.
+pub fn Element.in_marquee(e: Element, m: Bounds) -> bool {
+    let outer = e.outer_bounds()
+    if m.encloses(outer) { return true }
+    if !m.intersects(outer) || e.kind is .Frame { return false }
+    if e.kind is .Text | .StickyNote | .Image { return true }
+    let line = e.outline()
+    for p in line { if m.contains(p) { return true } }
+    for i in 1..line.len() {
+        if segment_crosses(m, line[i - 1], line[i]) { return true }
+    }
+    e.is_filled() && in_polygon(m.center(), line)
+}
+
+/// Whether the segment passes through the box, by clipping it against each side.
+pub fn segment_crosses(b: Bounds, p: Pt, q: Pt) -> bool {
+    let d = q.sub(p)
+    let lo = 0.0
+    let hi = 1.0
+    let sides = [(-d.x, p.x - b.x), (d.x, b.right() - p.x), (-d.y, p.y - b.y), (d.y, b.bottom() - p.y)]
+    for i in 0..4 {
+        let (run, room) = sides[i]
+        if run == 0.0 {
+            if room < 0.0 { return false }
+            continue
+        }
+        let t = room / run
+        if run < 0.0 { lo = std.f32.max(lo, t) } else { hi = std.f32.min(hi, t) }
+    }
+    lo <= hi
+}
+
+@derive(Copy, Eq, Show)
+pub enum Handle { NW, N, NE, E, SE, S, SW, W, Rotate, Point { ix: u64 }, Middle { ix: u64 } }
+
+pub const BOX_HANDLES: [Handle; 8] = [Handle.NW, Handle.N, Handle.NE, Handle.E, Handle.SE, Handle.S, Handle.SW, Handle.W]
+
+/// Where a box handle sits, as fractions of the box.
+pub fn Handle.anchor(h: Handle) -> Pt {
+    match h {
+        .NW => pt(0.0, 0.0)
+        .N | .Rotate => pt(0.5, 0.0)
+        .NE => pt(1.0, 0.0)
+        .E => pt(1.0, 0.5)
+        .SE => pt(1.0, 1.0)
+        .S => pt(0.5, 1.0)
+        .SW => pt(0.0, 1.0)
+        .W => pt(0.0, 0.5)
+        .Point { .. } | .Middle { .. } => pt(0.5, 0.5)
+    }
+}
+
+pub fn Handle.is_corner(h: Handle) -> bool { h is .NW | .NE | .SE | .SW }
+
+/// Screen points between a selected element and the frame drawn around it.
+pub const SELECT_PAD: f32 = 6.0
+/// Screen points from the frame up to the rotation handle.
+pub const ROTATE_REACH: f32 = 22.0
+pub const HANDLE_GRAB: f32 = 9.0
+
+/// The frame around the selection in screen points, turned with a single selected element.
+@derive(Copy, Eq, Show)
+pub struct SelectionFrame {
+    pub box: Bounds
+    pub angle: f32 = 0.0
+    pub can_rotate: bool = true
+    /// The side handles set where the lines of a text wrap, so they show on a single line too.
+    pub wraps: bool = false
+}
+
+pub fn SelectionFrame.at(f: SelectionFrame, h: Handle) -> Pt {
+    let a = h.anchor()
+    let p = f.box.at(a.x, a.y)
+    let lifted = if h is .Rotate { pt(p.x, p.y - ROTATE_REACH) } else { p }
+    lifted.rotate(f.box.center(), f.angle)
+}
+
+/// Side handles hide on a box too small to keep them apart from the corners.
+pub fn SelectionFrame.shows(f: SelectionFrame, h: Handle) -> bool {
+    match h {
+        .N | .S => f.box.w >= 44.0
+        .E | .W => f.box.h >= (if f.wraps { 24.0 } else { 44.0 })
+        .Rotate => f.can_rotate
+        _ => true
+    }
+}
+
+pub fn SelectionFrame.handle_at(f: SelectionFrame, p: Pt) -> Option<Handle> {
+    if f.can_rotate && f.at(.Rotate).dist(p) <= HANDLE_GRAB { return .Some(.Rotate) }
+    for i in 0..8 {
+        let h = BOX_HANDLES[i]
+        if f.shows(h) && f.at(h).dist(p) <= HANDLE_GRAB { return .Some(h) }
+    }
+    .None
+}
+
+pub fn SelectionFrame.contains(f: SelectionFrame, p: Pt) -> bool {
+    f.box.contains(p.rotate(f.box.center(), -f.angle))
+}
+
+/// Resizes `b`, turned by `angle`, so that `handle` follows the world point `to` while the
+/// opposite side stays where it is on the board. The box never turns inside out.
+pub fn resize_bounds(b: Bounds, angle: f32, handle: Handle, to: Pt, keep_aspect: bool) -> Bounds {
+    let c = b.center()
+    let q = to.rotate(c, -angle)
+    let a = handle.anchor()
+    let fixed = b.at(1.0 - a.x, 1.0 - a.y)
+    let min: f32 = 4.0
+    let w = if a.x == 0.5 { b.w } else { std.f32.max(if a.x == 1.0 { q.x - fixed.x } else { fixed.x - q.x }, min) }
+    let h = if a.y == 0.5 { b.h } else { std.f32.max(if a.y == 1.0 { q.y - fixed.y } else { fixed.y - q.y }, min) }
+    if keep_aspect && b.w > 0.0 && b.h > 0.0 {
+        let k = if a.x == 0.5 { h / b.h } else if a.y == 0.5 { w / b.w } else { std.f32.max(w / b.w, h / b.h) }
+        w = b.w * k
+        h = b.h * k
+    }
+    let x = if a.x == 1.0 { fixed.x } else if a.x == 0.0 { fixed.x - w } else { c.x - w / 2.0 }
+    let y = if a.y == 1.0 { fixed.y } else if a.y == 0.0 { fixed.y - h } else { c.y - h / 2.0 }
+    let moved = Bounds { x, y, w, h }.center().rotate(c, angle)
+    Bounds { x: moved.x - w / 2.0, y: moved.y - h / 2.0, w, h }
+}
+
+/// Carries `e` along when the box around it changes from `from` to `to`.
+pub fn Element.scale_with(mut e: Element, from: Bounds, to: Bounds) {
+    let sx = if from.w > 0.0 { to.w / from.w } else { 1.0 }
+    let sy = if from.h > 0.0 { to.h / from.h } else { 1.0 }
+    e.x = to.x + (e.x - from.x) * sx
+    e.y = to.y + (e.y - from.y) * sy
+    e.w = e.w * sx
+    e.h = e.h * sy
+    e.points = [pt(p.x * sx, p.y * sy) for p in e.points]
+    if e.kind is .Text {
+        e.look.font_size = std.f32.clamp(e.look.font_size * sy, 4.0, 800.0)
+        e.wrap_width = e.wrap_width * sy
+    }
+}
+
+/// `to` moved so that the drag from `from` covers a square.
+pub fn constrain_square(from: Pt, to: Pt) -> Pt {
+    let d = to.sub(from)
+    let side = std.f32.max(d.x.abs(), d.y.abs())
+    pt(from.x + std.f32.copysign(side, d.x), from.y + std.f32.copysign(side, d.y))
+}
+
+pub const ANGLE_STEP: f32 = 0.2617994
+
+/// The nearest multiple of 15 degrees.
+pub fn snap_angle(rad: f32) -> f32 { std.f32.round(rad / ANGLE_STEP) * ANGLE_STEP }
+
+/// `to` moved so that the line from `from` runs at a multiple of 15 degrees.
+pub fn constrain_angle(from: Pt, to: Pt) -> Pt {
+    let d = to.sub(from)
+    let (s, c) = std.f32.sin_cos(snap_angle(std.f32.atan2(d.y, d.x)))
+    let n = d.length()
+    pt(from.x + n * c, from.y + n * s)
+}
+
+/// World units between grid dots at 100% and the step that snap-to-grid uses.
+pub const GRID: f32 = 20.0
+
+pub fn snap_to_grid(p: Pt) -> Pt { pt(std.f32.round(p.x / GRID) * GRID, std.f32.round(p.y / GRID) * GRID) }
+
+/// A line that shows which edges or centers line up.
+@derive(Copy, Eq, Show)
+pub struct Guide { pub a: Pt, pub b: Pt }
+
+@derive(Eq, Show)
+pub struct Alignment { pub dx: f32 = 0.0, pub dy: f32 = 0.0, pub guides: Vec<Guide> = [] }
+
+/// The smallest shift within `reach` that lines an edge or the center of `lo..hi` up with
+/// one of `marks`.
+priv fn nearest_shift(lo: f32, hi: f32, marks: [f32], reach: f32) -> Option<f32> {
+    let best: Option<f32> = .None
+    let own = [lo, (lo + hi) / 2.0, hi]
+    for m in marks {
+        for i in 0..3 {
+            let d = m - own[i]
+            if d.abs() > reach { continue }
+            let closer = match best { .Some(b) => d.abs() < b.abs(), .None => true }
+            if closer { best = .Some(d) }
+        }
+    }
+    best
+}
+
+priv fn same_line(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+/// Lines `moving` up with the edges and centers of `others` when they are within `reach`.
+pub fn align_to(moving: Bounds, others: [Bounds], reach: f32) -> Alignment {
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    for o in others {
+        for i in 0..3 {
+            let f = i.to_f32() / 2.0
+            xs.push(o.x + o.w * f)
+            ys.push(o.y + o.h * f)
+        }
+    }
+    let sx = nearest_shift(moving.x, moving.right(), xs, reach)
+    let sy = nearest_shift(moving.y, moving.bottom(), ys, reach)
+    let out = Alignment { dx: sx ?? 0.0, dy: sy ?? 0.0 }
+    let at = Bounds { x: moving.x + out.dx, y: moving.y + out.dy, w: moving.w, h: moving.h }
+    for i in 0..3 {
+        let f = i.to_f32() / 2.0
+        let own = at.at(f, f)
+        let span: Option<Bounds> = .None
+        let flat: Option<Bounds> = .None
+        for o in others {
+            for k in 0..3 {
+                let m = o.at(k.to_f32() / 2.0, k.to_f32() / 2.0)
+                if sx.is_some() && same_line(m.x, own.x) { span = .Some((span ?? at).union(o)) }
+                if sy.is_some() && same_line(m.y, own.y) { flat = .Some((flat ?? at).union(o)) }
+            }
+        }
+        if span is .Some(s) { out.guides.push(Guide { a: pt(own.x, s.y), b: pt(own.x, s.bottom()) }) }
+        if flat is .Some(s) { out.guides.push(Guide { a: pt(s.x, own.y), b: pt(s.right(), own.y) }) }
+    }
+    out
+}
+
+/// World units between a bound arrow tip and the shape it points at.
+pub const BIND_GAP: f32 = 7.0
+
+/// Where a line from `toward` to the center of `e` meets the outline, `BIND_GAP` outside it.
+pub fn Element.attach_point(e: Element, toward: Pt) -> Pt {
+    let c = e.center()
+    let dir = toward.sub(c).unit()
+    let poly = if e.kind is .Text { e.bounds().corners(e.angle).to_vec() } else { e.outline() }
+    let reach: f32 = 0.0
+    for i in 0..poly.len() {
+        if ray_reach(c, dir, poly[i], poly[(i + 1) % poly.len()]) is .Some(t) { reach = std.f32.max(reach, t) }
+    }
+    c.add(dir.times(reach + BIND_GAP))
+}
+
+/// How far along `dir` from `from` the segment `a`-`b` lies.
+priv fn ray_reach(from: Pt, dir: Pt, a: Pt, b: Pt) -> Option<f32> {
+    let side = b.sub(a)
+    let den = dir.x * side.y - dir.y * side.x
+    if den.abs() < 0.000001 { return .None }
+    let d = a.sub(from)
+    let t = (d.x * side.y - d.y * side.x) / den
+    let u = (d.x * dir.y - d.y * dir.x) / den
+    if t >= 0.0 && u >= -0.0001 && u <= 1.0001 { .Some(t) } else { .None }
+}
+
+/// The top-most element an arrow end dropped at `p` attaches to.
+pub fn Doc.bind_target(d: Doc, p: Pt, except: u64) -> Option<u64> {
+    let i = d.elements.len()
+    while i > 0 {
+        i -= 1
+        let e = d.elements[i]
+        if e.id == except || !e.kind.is_bindable() || e.kind is .Frame { continue }
+        if !e.outer_bounds().inflate(BIND_GAP).contains(p) { continue }
+        let line = if e.kind is .Text { e.bounds().corners(0.0).to_vec() } else { e.outline() }
+        if in_polygon(p, line) || dist_to_polyline(p, line) <= BIND_GAP { return .Some(e.id) }
+    }
+    .None
+}
+
+/// Moves the ends of every bound arrow and line back onto the shapes they are attached to.
+pub fn Doc.refresh_bindings(mut d: Doc) { for i in 0..d.elements.len() { d.reattach(i) } }
+
+/// Moves the ends of the lines in `ids` and of the lines bound to something in `ids`. Lines that
+/// have nothing to do with the change stay exactly where they are.
+pub fn Doc.reroute(mut d: Doc, ids: Set<u64>) {
+    for i in 0..d.elements.len() {
+        if ids.contains(d.elements[i].id) || in_set(d.elements[i].start_binding, ids) || in_set(d.elements[i].end_binding, ids) { d.reattach(i) }
+    }
+}
+
+/// The same after `ids` moved without a change of shape. A line that moved together with
+/// everything it is bound to keeps its ends.
+pub fn Doc.reroute_moved(mut d: Doc, ids: Set<u64>) {
+    for i in 0..d.elements.len() {
+        let e = d.elements[i]
+        let start = in_set(e.start_binding, ids)
+        let end = in_set(e.end_binding, ids)
+        let whole = ids.contains(e.id) && (start || e.start_binding.is_none()) && (end || e.end_binding.is_none())
+        if (start || end || ids.contains(e.id)) && !whole { d.reattach(i) }
+    }
+}
+
+priv fn in_set(id: Option<u64>, ids: Set<u64>) -> bool { match id { .Some(i) => ids.contains(i), .None => false } }
+
+/// Puts the bound ends of line `i` back onto their shapes.
+priv fn Doc.reattach(mut d: Doc, i: u64) {
+    if !d.elements[i].kind.is_linear() { return }
+    let from = bound_index(d, d.elements[i].start_binding)
+    let to = bound_index(d, d.elements[i].end_binding)
+    if from.is_none() && to.is_none() { return }
+    let pts = d.elements[i].world_points()
+    if pts.len() < 2 { return }
+    let last = pts.len() - 1
+    let start_aim = if last > 1 { pts[1] } else if to is .Some(t) { d.elements[t].center() } else { pts[last] }
+    let end_aim = if last > 1 { pts[last - 1] } else if from is .Some(f) { d.elements[f].center() } else { pts[0] }
+    if from is .Some(f) { pts[0] = d.elements[f].attach_point(start_aim) }
+    if to is .Some(t) { pts[last] = d.elements[t].attach_point(end_aim) }
+    d.elements[i].set_world_points(pts)
+}
+
+priv fn bound_index(d: Doc, id: Option<u64>) -> Option<u64> {
+    match id { .Some(i) => d.index_of(i), .None => .None }
+}
+
+/// Drops points that leave the path within `tolerance` of where it was (Douglas-Peucker).
+pub fn simplify(pts: [Pt], tolerance: f32) -> Vec<Pt> {
+    let n = pts.len()
+    if n < 3 { return pts.to_vec() }
+    let keep = Vec.filled<bool>(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let spans: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try spans.pop()).ok() is .Some(span) {
+        let (from, to) = span
+        let far: f32 = 0.0
+        let at = from
+        for i in from + 1..to {
+            let d = dist_to_segment(pts[i], pts[from], pts[to])
+            if d > far {
+                far = d
+                at = i
+            }
+        }
+        if far > tolerance {
+            keep[at] = true
+            spans.push((from, at))
+            spans.push((at, to))
+        }
+    }
+    [pts[i] for i in 0..n if keep[i]]
+}

@@ -1,0 +1,553 @@
+/// Image files on the board: the original bytes, the bitmap the window shows, turned and flipped
+/// copies of it, and the least-recently-used list of what the window holds as textures.
+namespace blood_draw
+
+/// The largest image file the board takes.
+pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024
+/// Longest side of the bitmap shown on the board. The original bytes are kept next to it.
+pub const DISPLAY_EDGE: u32 = 2048
+
+pub fn image_caps() -> image.Caps { image.Caps { max_pixels: 64_000_000u64, max_chunks: 4096u64 } }
+
+@derive(Copy, Eq, Show)
+pub enum ImageProblem { TooBig { bytes: u64 }, TooManyPixels { w: u32, h: u32 }, Unsupported, Damaged }
+
+/// What to tell the user about a file that did not load.
+pub fn ImageProblem.text(p: ImageProblem, name: str) -> str {
+    match p {
+        .TooBig { bytes } => "$name is ${size_text(bytes)}. The limit is ${size_text(MAX_IMAGE_BYTES)}"
+        .TooManyPixels { w, h } => "$name is $w×$h pixels. The limit is 64 megapixels"
+        .Unsupported => "$name is not an image Blood Draw can read"
+        .Damaged => "$name is damaged and cannot be read"
+    }
+}
+
+/// `18.4 MB`, `142 KB` or `12 B`.
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1024 * 1024 { return "${(bytes + 512) / 1024} KB" }
+    let tenths = (bytes * 10 + 512 * 1024) / (1024 * 1024)
+    if tenths < 10240 { return if tenths % 10 == 0 { "${tenths / 10} MB" } else { "${tenths / 10}.${tenths % 10} MB" } }
+    let gb = tenths / 1024
+    "${gb / 10}.${gb % 10} GB"
+}
+
+pub struct Asset {
+    pub id: u64
+    pub name: str
+    pub format: image.Format
+    /// Size as shown, after the camera's orientation mark is applied.
+    pub w: u32
+    pub h: u32
+    /// The file exactly as it was read.
+    pub bytes: Vec<u8>
+    /// BLAKE3 of `bytes`.
+    digest: [u8; 32]
+    orientation: u8 = 1
+    /// The display bitmap and its halved copies, largest first. Empty until first shown.
+    levels: Vec<image.Image> = []
+    /// The pixels turned out to be unreadable.
+    broken: bool = false
+}
+
+/// Every image the drawing uses, by an id made from the content, so equal files share one entry.
+pub struct AssetStore {
+    pub assets: Vec<Asset> = []
+    /// Counts changes of the list, so nobody has to compare it.
+    pub rev: u64 = 0
+}
+
+priv fn AssetStore.index_of(s: AssetStore, id: u64) -> Option<u64> {
+    for i in 0..s.assets.len() { if s.assets[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn AssetStore.get(s: AssetStore, id: u64) -> Option<view Asset> from { s } {
+    match s.index_of(id) { .Some(i) => .Some(s.assets[i]), .None => .None }
+}
+
+priv fn problem_of(e: image.Error) -> ImageProblem {
+    match e { .Malformed => .Damaged, .Unsupported => .Unsupported, .PixelLimit { w, h } => .TooManyPixels { w, h } }
+}
+
+/// A TGA file without a footer has no mark to know it by, so its name decides.
+priv fn is_tga(name: str) -> bool { std.text.lower(name).ends_with(".tga") }
+
+priv fn header_of(name: str, bytes: [u8]) -> image.Header fails { ImageProblem } {
+    match try image.inspect(bytes, image_caps()) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e is .Unsupported && is_tga(name) && (try image.tga_inspect(bytes, image_caps())).ok() is .Some(h) { return h }
+            fail problem_of(e)
+        }
+    }
+}
+
+priv fn pixels_of(format: image.Format, bytes: [u8]) -> image.Image fails { ImageProblem } {
+    let got = if format is .Tga { try image.tga_decode(bytes, image_caps()) } else { try image.decode(bytes, image_caps()) }
+    match move got { .Ok(m) => m, .Err(e) => fail problem_of(e) }
+}
+
+/// Adds a file without decoding its pixels, which happens when it is first shown.
+pub fn AssetStore.add(mut s: AssetStore, name: str, move bytes: Vec<u8>) -> u64 fails { ImageProblem } {
+    if bytes.len() > MAX_IMAGE_BYTES { fail .TooBig { bytes: bytes.len() } }
+    let digest = std.hash.blake3(bytes)
+    // 53 bits survive a trip through any JSON reader.
+    let id = std.num.max(std.bytes.load_u64_le(digest, 0) & 0x1FFFFFFFFFFFFF, 1)
+    loop {
+        let .Some(i) = s.index_of(id) else { break }
+        if s.assets[i].digest == digest { return id }
+        id += 1
+    }
+    let h = header_of(name, bytes)?
+    if h.w == 0 || h.h == 0 { fail .Damaged }
+    let orientation: u8 = if h.format is .Jpeg { jpeg_orientation(bytes) } else { 1 }
+    let (w, tall) = if orientation >= 5 { (h.h, h.w) } else { (h.w, h.h) }
+    s.assets.push(Asset { id, name: name.clone(), format: h.format, w, h: tall, bytes, digest, orientation })
+    s.rev += 1
+    id
+}
+
+/// Adds a file and decodes it at once, so a damaged one is refused and leaves nothing behind.
+pub fn AssetStore.add_checked(mut s: AssetStore, name: str, move bytes: Vec<u8>) -> u64 fails { ImageProblem } {
+    let before = s.assets.len()
+    let id = s.add(name, move bytes)?
+    let .Some(i) = s.index_of(id) else { fail .Damaged }
+    if s.assets[i].load() is .Some(p) {
+        if s.assets.len() > before { let _ = s.assets.try_remove(i) }
+        s.rev += 1
+        fail p
+    }
+    id
+}
+
+/// Takes an asset over from another store.
+pub fn AssetStore.adopt(mut s: AssetStore, move a: Asset) {
+    if s.index_of(a.id).is_some() { return }
+    s.assets.push(a)
+    s.rev += 1
+}
+
+/// Keeps only the assets in `ids`.
+pub fn AssetStore.retain(mut s: AssetStore, ids: Set<u64>) {
+    s.assets.retain { a => ids.contains(a.id) }
+    s.rev += 1
+}
+
+/// Decodes the file and makes the display bitmap, once.
+priv fn Asset.load(mut a: Asset) -> Option<ImageProblem> {
+    if a.broken { return .Some(.Damaged) }
+    if !a.levels.is_empty() { return .None }
+    match try pixels_of(a.format, a.bytes) {
+        .Ok(full) => a.levels.push(oriented(fit_edge(move full, DISPLAY_EDGE), a.orientation))
+        .Err(p) => {
+            a.broken = true
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// `m` scaled down so its longest side is at most `edge`. A smaller one stays as it is.
+pub fn fit_edge(move m: image.Image, edge: u32) -> image.Image {
+    if std.num.max(m.w, m.h) <= edge { return m }
+    let (w, h) = image.lod_size(m.w, m.h, .Edge(edge))
+    match try image.resize(m, w, h) { .Ok(small) => small, .Err(_) => m }
+}
+
+/// The level of the display bitmap for `edge`: the smallest one that is still at least that large.
+priv fn Asset.level(mut a: Asset, edge: u32) -> Option<u64> {
+    if a.load().is_some() { return .None }
+    let i: u64 = 0
+    loop {
+        let side = std.num.max(a.levels[i].w, a.levels[i].h)
+        if side / 2 < edge || side <= MIN_EDGE { return .Some(i) }
+        if i + 1 == a.levels.len() {
+            let (w, h) = image.lod_size(a.levels[i].w, a.levels[i].h, .Edge(side / 2))
+            match try image.resize(a.levels[i], w, h) { .Ok(half) => a.levels.push(half), .Err(_) => return .Some(i) }
+        }
+        i += 1
+    }
+}
+
+/// The display bitmap at its full size.
+pub fn AssetStore.display(mut s: AssetStore, id: u64) -> Option<view image.Image> from { s } {
+    let .Some(i) = s.index_of(id) else { return .None }
+    if s.assets[i].load().is_some() { return .None }
+    .Some(s.assets[i].levels[0])
+}
+
+/// The orientation a camera wrote into a JPEG: 1 is upright, up to 8 for turned and mirrored ones.
+/// The decoder leaves it alone, and without it a phone photo lies on its side.
+pub fn jpeg_orientation(b: [u8]) -> u8 {
+    let at: u64 = 2
+    while at + 4 <= b.len {
+        if b[at] != 0xFF { return 1 }
+        let kind = b[at + 1]
+        if kind == 0xDA || kind == 0xD9 { return 1 }
+        let size = std.bytes.load_u16_be(b, at + 2).to_u64()
+        let end = at + 2 + size
+        if size < 2 || end > b.len { return 1 }
+        if kind == 0xE1 && size >= 16 && b[at + 4..at + 10] == EXIF_MARK { return tiff_orientation(b[at + 10..end]) }
+        at = end
+    }
+    1
+}
+
+priv const EXIF_MARK: [u8; 6] = ['E', 'x', 'i', 'f', 0, 0]
+
+/// Reads tag 0x0112 from the first directory of the TIFF block inside an EXIF mark.
+priv fn tiff_orientation(t: [u8]) -> u8 {
+    if t.len < 8 { return 1 }
+    let little = t[0] == 'I'
+    let first = (if little { std.bytes.load_u32_le(t, 4) } else { std.bytes.load_u32_be(t, 4) }).to_u64()
+    if first + 2 > t.len { return 1 }
+    let count = exif_u16(t, first, little)
+    for i in 0..count {
+        let at = first + 2 + 12 * i
+        if at + 12 > t.len { return 1 }
+        if exif_u16(t, at, little) == 0x0112 {
+            let v = exif_u16(t, at + 8, little)
+            return if v >= 1 && v <= 8 { v.to_u8() } else { 1 }
+        }
+    }
+    1
+}
+
+priv fn exif_u16(t: [u8], at: u64, little: bool) -> u64 { (if little { std.bytes.load_u16_le(t, at) } else { std.bytes.load_u16_be(t, at) }).to_u64() }
+
+/// Turns and mirrors a bitmap the way EXIF orientation `o` asks.
+pub fn oriented(move m: image.Image, o: u8) -> image.Image {
+    if o <= 1 || o > 8 { return m }
+    let w = m.w.to_u64()
+    let h = m.h.to_u64()
+    let (ow, oh) = if o >= 5 { (h, w) } else { (w, h) }
+    let out = Vec.filled<u8>(w * h * 4, 0)
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = match o {
+                2 => (w - 1 - x, y)
+                3 => (w - 1 - x, h - 1 - y)
+                4 => (x, h - 1 - y)
+                5 => (y, x)
+                6 => (y, h - 1 - x)
+                7 => (w - 1 - y, h - 1 - x)
+                _ => (w - 1 - y, x)
+            }
+            let from = (sy * w + sx) * 4
+            let to = (y * ow + x) * 4
+            for k in 0..4 { out[to + k] = m.pixels[from + k] }
+        }
+    }
+    image.Image { w: ow.to_u32(), h: oh.to_u32(), pixels: out }
+}
+
+// Variants ------------------------------------------------------------------
+
+/// Turns are kept in this many steps for a full circle, so an edge 1000 points from the center
+/// is off by less than one point.
+pub const TURN_STEPS: u32 = 4096
+priv const MIN_EDGE: u32 = 256
+/// While an image is being turned or resized it is resampled at this size, for speed.
+pub const DRAFT_EDGE: u32 = 512
+
+/// One bitmap the window can hold for an asset. A plain one is stretched by the window. A turned
+/// or rounded one has its shape in its pixels, because the window can do neither.
+@derive(Copy, Eq, Hash, Show)
+pub struct VariantKey {
+    pub asset: u64
+    /// Longest side wanted: 256 and its doubles, up to 2048 on the board and 4096 in an export.
+    pub edge: u32 = DISPLAY_EDGE
+    pub turn: u32 = 0
+    pub flip_h: bool = false
+    pub flip_v: bool = false
+    /// Width over height in thousandths and corner radius in thousandths of the short side. Zero for a plain one.
+    pub aspect: u32 = 0
+    pub corner: u32 = 0
+    /// The shown part: left, top, width and height in `CROP_STEPS` steps of the whole picture,
+    /// 16 bits each. Zero shows all of it.
+    pub crop: u64 = 0
+}
+
+priv const CROP_STEPS: f32 = 10000.0
+
+priv fn crop_step(v: f32) -> u64 { std.f32.round(std.f32.clamp(v, 0.0, 1.0) * CROP_STEPS).to_u64() }
+
+priv fn pack_crop(c: Crop) -> u64 {
+    (crop_step(c.x) << 48) | (crop_step(c.y) << 32) | (std.num.max(crop_step(c.w), 1) << 16) | std.num.max(crop_step(c.h), 1)
+}
+
+/// The part numbered `ix` of a packed crop: left, top, width or height.
+priv fn crop_part(packed: u64, ix: u64) -> f32 { ((packed >> (48 - 16 * ix)) & 0xFFFF).to_f32() / CROP_STEPS }
+
+/// `angle` as a step of `TURN_STEPS`.
+pub fn turn_of(angle: f32) -> u32 {
+    let steps = std.f32.round(std.f32.rem_euclid(angle / std.f32.TAU, 1.0) * TURN_STEPS.to_f32()).to_u32()
+    steps % TURN_STEPS
+}
+
+/// The bitmap to show `e` with when it covers `pixels` device pixels on its longest side.
+pub fn Element.variant(e: Element, asset: u64, pixels: f32, draft: bool, max_edge: u32 = DISPLAY_EDGE) -> VariantKey {
+    let edge: u32 = MIN_EDGE
+    while edge < max_edge && edge.to_f32() < pixels { edge *= 2 }
+    let key = VariantKey { asset, edge, turn: turn_of(e.angle), flip_h: e.flip_h, flip_v: e.flip_v }
+    if e.crop is .Some(c) { key.crop = pack_crop(c) }
+    let radius = e.image_radius()
+    if key.turn == 0 && radius <= 0.0 { return key }
+    if draft { key.edge = std.num.min(edge, DRAFT_EDGE) }
+    let short = std.f32.max(std.f32.min(e.w, e.h), 0.001)
+    key.aspect = std.f32.clamp(std.f32.round(1000.0 * e.w / std.f32.max(e.h, 0.001)), 1.0, 1000000.0).to_u32()
+    key.corner = std.f32.round(1000.0 * radius / short).to_u32()
+    key
+}
+
+/// The bytes `render` gives for `key`, up to rounding, without decoding anything.
+pub fn AssetStore.cost(s: AssetStore, key: VariantKey) -> u64 {
+    let .Some(i) = s.index_of(key.asset) else { return 0 }
+    if s.assets[i].broken { return 0 }
+    if key.aspect != 0 {
+        let ratio = key.aspect.to_f32() / 1000.0
+        let edge = key.edge.to_f32()
+        let whole = if ratio >= 1.0 { Bounds { w: edge, h: edge / ratio } } else { Bounds { w: edge * ratio, h: edge } }
+        let box = whole.rotated(key.turn.to_f32() / TURN_STEPS.to_f32() * std.f32.TAU)
+        return (box.w * box.h * 4.0).to_u64()
+    }
+    let (w, h) = (s.assets[i].w.to_f32(), s.assets[i].h.to_f32())
+    if key.crop != 0 {
+        w *= crop_part(key.crop, 2)
+        h *= crop_part(key.crop, 3)
+    }
+    let k = std.f32.min(std.num.max(key.edge, DISPLAY_EDGE).to_f32() / std.f32.max(std.f32.max(w, h), 1.0), 1.0)
+    while std.f32.max(w, h) * k / 2.0 >= std.num.max(key.edge, MIN_EDGE).to_f32() { k /= 2.0 }
+    (w * k * h * k * 4.0).to_u64()
+}
+
+/// The pixels for `key`, or none when its file cannot be read.
+pub fn AssetStore.render(mut s: AssetStore, key: VariantKey) -> Option<image.Image> {
+    let .Some(i) = s.index_of(key.asset) else { return .None }
+    // A cropped picture is cut from one large enough to leave the asked size.
+    let edge_of_all = if key.crop == 0 { key.edge } else {
+        std.num.min((key.edge.to_f32() / std.f32.max(crop_part(key.crop, 2), crop_part(key.crop, 3))).to_u32(), std.num.max(key.edge, DISPLAY_EDGE))
+    }
+    if edge_of_all > DISPLAY_EDGE && std.num.max(s.assets[i].w, s.assets[i].h) > DISPLAY_EDGE && !s.assets[i].broken {
+        let .Some(full) = (try pixels_of(s.assets[i].format, s.assets[i].bytes)).ok() else { return .None }
+        return .Some(key.finish(oriented(fit_edge(move full, edge_of_all), s.assets[i].orientation)))
+    }
+    let .Some(l) = s.assets[i].level(edge_of_all) else { return .None }
+    .Some(key.finish(s.assets[i].levels[l]))
+}
+
+/// Cuts, mirrors, rounds and turns `whole` as the key says.
+priv fn VariantKey.finish(key: VariantKey, whole: view image.Image) -> image.Image {
+    if key.crop != 0 { return VariantKey { crop: 0, ..key }.finish(cropped(whole, key.crop)) }
+    let from = whole
+    if key.aspect == 0 { return flipped(from, Mirror { h: key.flip_h, v: key.flip_v }) }
+    let ratio = key.aspect.to_f32() / 1000.0
+    let edge = key.edge.to_f32()
+    let (w, h) = if ratio >= 1.0 { (edge, std.f32.max(edge / ratio, 1.0)) } else { (std.f32.max(edge * ratio, 1.0), edge) }
+    let angle = key.turn.to_f32() / TURN_STEPS.to_f32() * std.f32.TAU
+    turned(from, w, h, angle, Mirror { h: key.flip_h, v: key.flip_v }, key.corner.to_f32() / 1000.0 * std.f32.min(w, h))
+}
+
+priv fn crop_pixel(share: f32, size: u32) -> u64 { std.num.min(std.f32.round(share * size.to_f32()).to_u32(), size).to_u64() }
+
+/// The part of `m` that a packed crop shows, at least one pixel.
+priv fn cropped(m: view image.Image, crop: u64) -> image.Image {
+    let (x, y, w, h) = (crop_part(crop, 0), crop_part(crop, 1), crop_part(crop, 2), crop_part(crop, 3))
+    let x0 = std.num.min(crop_pixel(x, m.w), m.w.to_u64() - 1)
+    let y0 = std.num.min(crop_pixel(y, m.h), m.h.to_u64() - 1)
+    let x1 = std.num.max(crop_pixel(x + w, m.w), x0 + 1)
+    let y1 = std.num.max(crop_pixel(y + h, m.h), y0 + 1)
+    let out = Vec.with_capacity<u8>((x1 - x0) * (y1 - y0) * 4)
+    for line in y0..y1 {
+        let row = line * m.w.to_u64() * 4
+        out.append_copy(m.pixels[row + x0 * 4..row + x1 * 4].to_vec())
+    }
+    image.Image { w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32(), pixels: out }
+}
+
+/// Which ways a bitmap is mirrored: left to right, and top to bottom.
+@derive(Copy, Eq, Show)
+pub struct Mirror { pub h: bool = false, pub v: bool = false }
+
+/// A copy of `m`, mirrored.
+pub fn flipped(m: view image.Image, by: Mirror) -> image.Image {
+    let w = m.w.to_u64()
+    let tall = m.h.to_u64()
+    if !by.h && !by.v { return image.Image { w: m.w, h: m.h, pixels: m.pixels.clone() } }
+    let out = Vec.with_capacity<u8>(m.pixels.len())
+    for y in 0..tall {
+        let row = (if by.v { tall - 1 - y } else { y }) * w * 4
+        for x in 0..w {
+            let at = row + (if by.h { w - 1 - x } else { x }) * 4
+            for k in 0..4 { out.push(m.pixels[at + k]) }
+        }
+    }
+    image.Image { w: m.w, h: m.h, pixels: out }
+}
+
+/// `m` stretched to `w` by `h`, mirrored, rounded by `radius` and turned clockwise by `angle`
+/// about its center, in the smallest box that holds it. Samples are bilinear; edges fade over one
+/// pixel, and everything outside is transparent.
+pub fn turned(m: view image.Image, w: f32, h: f32, angle: f32, by: Mirror, radius: f32) -> image.Image {
+    let box = Bounds { w, h }.rotated(angle)
+    let ow = std.num.max(std.f32.round(box.w).to_u32(), 1)
+    let oh = std.num.max(std.f32.round(box.h).to_u32(), 1)
+    let cos = std.f32.cos(angle)
+    let sin = std.f32.sin(angle)
+    // The output box is rounded to whole pixels, and the window stretches it back.
+    let kx = box.w / ow.to_f32()
+    let ky = box.h / oh.to_f32()
+    let sx = m.w.to_f32() / w * (if by.h { -1.0 } else { 1.0 })
+    let sy = m.h.to_f32() / h * (if by.v { -1.0 } else { 1.0 })
+    let (mx, my) = (m.w.to_f32() / 2.0, m.h.to_f32() / 2.0)
+    let (last_x, last_y) = (m.w.to_f32() - 1.0, m.h.to_f32() - 1.0)
+    let stride = m.w.to_u64() * 4
+    let out = Vec.filled<u8>(ow.to_u64() * oh.to_u64() * 4, 0)
+    let src = m.pixels.view_of()
+    let at: u64 = 0
+    for y in 0..oh {
+        let dy = (y.to_f32() + 0.5) * ky - box.h / 2.0
+        for x in 0..ow {
+            let dx = (x.to_f32() + 0.5) * kx - box.w / 2.0
+            let lx = dx * cos + dy * sin
+            let ly = dy * cos - dx * sin
+            let cover = std.f32.clamp(0.5 - box_distance(lx, ly, w / 2.0, h / 2.0, radius), 0.0, 1.0)
+            if cover > 0.0 {
+                let u = std.f32.clamp(lx * sx + mx - 0.5, 0.0, last_x)
+                let v = std.f32.clamp(ly * sy + my - 0.5, 0.0, last_y)
+                let x0 = std.f32.floor(u)
+                let y0 = std.f32.floor(v)
+                let fx = u - x0
+                let fy = v - y0
+                let a = y0.to_u64() * stride + x0.to_u64() * 4
+                let right: u64 = if x0 < last_x { 4 } else { 0 }
+                let down: u64 = if y0 < last_y { stride } else { 0 }
+                blend4(src, a, a + right, a + down, a + right + down, fx, fy, cover, mut out, at)
+            }
+            at += 4
+        }
+    }
+    image.Image { w: ow, h: oh, pixels: out }
+}
+
+/// Signed distance from a point to a rounded box around the origin, negative inside.
+@inline
+priv fn box_distance(x: f32, y: f32, half_w: f32, half_h: f32, r: f32) -> f32 {
+    let qx = x.abs() - half_w + r
+    let qy = y.abs() - half_h + r
+    if qx <= 0.0 || qy <= 0.0 { return std.f32.max(qx, qy) - r }
+    std.f32.sqrt(qx * qx + qy * qy) - r
+}
+
+/// Mixes four straight-alpha pixels by weight times alpha, so a clear pixel adds no color.
+@inline
+priv fn blend4(src: [u8], a: u64, b: u64, c: u64, d: u64, fx: f32, fy: f32, cover: f32, mut out: Vec<u8>, at: u64) {
+    let wa = (1.0 - fx) * (1.0 - fy) * src[a + 3].to_f32()
+    let wb = fx * (1.0 - fy) * src[b + 3].to_f32()
+    let wc = (1.0 - fx) * fy * src[c + 3].to_f32()
+    let wd = fx * fy * src[d + 3].to_f32()
+    let sum = wa + wb + wc + wd
+    if sum <= 0.0 { return }
+    for k in 0..3 {
+        let v = (src[a + k].to_f32() * wa + src[b + k].to_f32() * wb + src[c + k].to_f32() * wc + src[d + k].to_f32() * wd) / sum
+        out[at + k] = (v + 0.5).to_u8()
+    }
+    out[at + 3] = (sum * cover + 0.5).to_u8()
+}
+
+// Textures ------------------------------------------------------------------
+
+/// A window holds 256 images at most. This leaves room for others and for a safe margin.
+pub const MAX_TEXTURES: u64 = 192
+pub const MAX_TEXTURE_BYTES: u64 = 768 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+priv struct Slot { key: VariantKey, id: ui.ImageId, bytes: u64, used: u64 }
+
+/// Which variants the window holds as textures. It only decides; the caller uploads and releases,
+/// so the policy is tested without a window.
+pub struct TextureCache {
+    slots: Map<VariantKey, Slot> = Map.new()
+    pub bytes: u64 = 0
+    /// Counts frames. A slot used in this frame is never dropped.
+    clock: u64 = 0
+    /// What the last reconciliation was for: the plan, the list of assets and the variants it
+    /// showed. While these stay the same there is nothing to do.
+    pub plan: u64 = std.u64.MAX
+    pub store_rev: u64 = 0
+    pub wanted: Vec<VariantKey> = []
+    /// Some of what is shown has no texture, because the window cannot hold more.
+    pub short: bool = false
+    /// Counts reconciliations and uploads, for tests.
+    pub runs: u64 = 0
+    pub uploads: u64 = 0
+}
+
+/// The different variants in `shown`, in order, as many as a window can hold, and how many there are.
+pub fn first_variants(shown: [VariantKey]) -> (Vec<VariantKey>, u64) {
+    let seen: Set<VariantKey> = Set.new()
+    let out: Vec<VariantKey> = []
+    for k in shown { if seen.insert(k) && out.len() < MAX_TEXTURES { out.push(k) } }
+    (out, seen.len())
+}
+
+pub fn TextureCache.len(c: TextureCache) -> u64 { c.slots.len() }
+
+pub fn TextureCache.find(c: TextureCache, key: VariantKey) -> ui.ImageId {
+    match c.slots.lookup(key) { .Some(s) => s.id, .None => ui.ImageId.none() }
+}
+
+/// Starts a frame that shows `wanted` and returns the ones that are not loaded, each once.
+pub fn TextureCache.begin_frame(mut c: TextureCache, wanted: [VariantKey]) -> Vec<VariantKey> {
+    c.clock += 1
+    let missing: Vec<VariantKey> = []
+    for k in wanted {
+        match c.slots.lookup(k) {
+            .Some(s) => c.slots.insert(k, Slot { used: c.clock, ..s })
+            .None => if !missing.contains(k) { missing.push(k) }
+        }
+    }
+    missing
+}
+
+/// Drops the longest unused slots until `bytes` more fit, and returns the textures to release.
+/// `.None` means the frame itself needs every slot, and nothing was dropped.
+pub fn TextureCache.make_room(mut c: TextureCache, bytes: u64) -> Option<Vec<ui.ImageId>> {
+    let old: Vec<Slot> = []
+    c.slots.for_each { _k, s => if s.used < c.clock { old.push(s) } }
+    old.sort_by { (a: Slot, b: Slot) -> Ordering => if a.used < b.used { .Less } else if a.used > b.used { .Greater } else { .Equal } }
+    let count = c.len()
+    let held = c.bytes
+    let drop: u64 = 0
+    while count + 1 > MAX_TEXTURES || (held + bytes > MAX_TEXTURE_BYTES && count > 0) {
+        if drop == old.len() { return .None }
+        held -= old[drop].bytes
+        count -= 1
+        drop += 1
+    }
+    let gone: Vec<ui.ImageId> = []
+    for i in 0..drop {
+        let _ = c.slots.remove(old[i].key)
+        if !old[i].id.is_none() { gone.push(old[i].id) }
+    }
+    c.bytes = held
+    .Some(gone)
+}
+
+/// Records an upload. A failed one is kept as an empty slot, so it is not tried on every frame.
+pub fn TextureCache.put(mut c: TextureCache, key: VariantKey, id: ui.ImageId, bytes: u64) {
+    c.slots.insert(key, Slot { key, id, bytes, used: c.clock })
+    c.bytes += bytes
+}
+
+/// Forgets the variants of assets that `store` no longer has and returns their textures.
+pub fn TextureCache.forget_missing(mut c: TextureCache, store: AssetStore) -> Vec<ui.ImageId> {
+    let gone: Vec<Slot> = []
+    c.slots.for_each { k, s => if store.index_of(k.asset).is_none() { gone.push(s) } }
+    for s in gone {
+        let _ = c.slots.remove(s.key)
+        c.bytes -= s.bytes
+    }
+    [s.id for s in gone if !s.id.is_none()]
+}

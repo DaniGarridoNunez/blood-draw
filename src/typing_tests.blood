@@ -1,0 +1,262 @@
+/// Tests for the inline editor: keys of both systems, undo inside a text, input methods and
+/// paragraphs that wrap.
+namespace blood_draw
+
+/// A window with an open text element that holds `text`.
+priv fn typing(text: str) -> Rig {
+    let r = Rig.open(Options {})
+    r.key(letter('t').key, ui.Mods {})
+    r.press(pt(600.0, 400.0))
+    r.text(text)
+    r
+}
+
+priv fn typed_text(r: Rig) -> str { r.app.ed.doc.elements[0].text.clone() }
+
+test "shortcuts that leave the text end typing first and then run" {
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let cases: Vec<(u8, ui.Mods)> = [('s', cmd_shift), ('S', cmd_shift), ('o', cmd), ('n', cmd), ('k', cmd), ('e', cmd_shift), ('q', cmd)]
+    for (ch, mods) in cases {
+        let r = typing("keep")
+        r.key(letter(ch).key, mods)
+        assert r.app.edit.is_none()
+        assert typed_text(r) == "keep"
+        match ch {
+            's' | 'S' => { assert r.app.requests == [Request.Ask(.SaveAs)] }
+            'o' => { assert r.app.overlay is .Unsaved(.Open) }
+            'n' => { assert r.app.overlay is .Unsaved(.New) }
+            'k' => { assert r.app.overlay is .Palette }
+            'e' => { assert r.app.overlay is .Export }
+            _ => { assert r.app.overlay is .Unsaved(.Exit) }
+        }
+    }
+}
+
+test "text counts as a change from the first letter to the last undo" {
+    let r = typing("")
+    assert !r.app.dirty()
+    r.text("a")
+    assert r.app.dirty()
+    r.key(letter('z').key, ui.Mods { cmd: true })
+    assert typed_text(r) == "" && r.app.edit.is_some()
+    assert !r.app.dirty()
+}
+
+test "undo and redo inside a text go word by word" {
+    let r = typing("")
+    for c in ["o", "n", "e"] { r.text(c) }
+    r.key(.Space, ui.Mods {})
+    for c in ["t", "w", "o"] { r.text(c) }
+    let undo = ui.Mods { cmd: true }
+    let redo = ui.Mods { cmd: true, shift: true }
+    r.key(letter('z').key, undo)
+    assert typed_text(r) == "one "
+    r.key(letter('z').key, undo)
+    assert typed_text(r) == ""
+    r.key(letter('z').key, undo)
+    assert typed_text(r) == "" && r.app.edit.is_some()
+    r.key(letter('z').key, redo)
+    r.key(letter('z').key, redo)
+    assert typed_text(r) == "one two"
+    r.key(.Escape, ui.Mods {})
+    // Outside, the whole text is one step.
+    r.key(letter('z').key, undo)
+    assert r.app.ed.doc.elements.is_empty()
+}
+
+/// Presses `key` with the caret at `at` in "one two\nthree four".
+priv fn pressed(at: u64, key: ui.KeyIn, mods: ui.Mods, mac: bool) -> (str, u64) {
+    let e = Element { kind: .Text, text: "one two\nthree four" }
+    e.fit_text()
+    let t = TextEdit { id: 1, caret: at, anchor: at }
+    assert t.key(mut e, key, mods, mac)
+    (e.text, t.caret)
+}
+
+test "each system has its own keys for words and lines" {
+    let whole = "one two\nthree four"
+    let cmd = ui.Mods { cmd: true }
+    let opt = ui.Mods { opt: true }
+    assert pressed(16, .Left, cmd, true) == (whole.clone(), 8)
+    assert pressed(10, .Right, cmd, true) == (whole.clone(), 18)
+    assert pressed(16, .Left, opt, true) == (whole.clone(), 14)
+    assert pressed(8, .Right, opt, true) == (whole.clone(), 13)
+    assert pressed(16, .Backspace, cmd, true) == ("one two\nur", 8)
+    assert pressed(13, .Backspace, opt, true) == ("one two\n four", 8)
+    assert pressed(16, .Left, cmd, false) == (whole.clone(), 14)
+    assert pressed(8, .Right, cmd, false) == (whole.clone(), 13)
+    assert pressed(13, .Backspace, cmd, false) == ("one two\n four", 8)
+    assert pressed(10, .Home, ui.Mods {}, false) == (whole.clone(), 8)
+    assert pressed(10, .End, ui.Mods {}, false) == (whole.clone(), 18)
+    assert pressed(10, .Home, cmd, false) == (whole.clone(), 0)
+}
+
+test "composed text is shown at the caret, underlined, and kept when typing ends" {
+    let r = typing("a😀b")
+    r.key(.Left, ui.Mods {})
+    let before = r.app.marks.len()
+    r.input(.Preedit { text: "にほ", cursor_start: 6, cursor_end: 6 })
+    // The drawing itself changes only with the commit.
+    assert typed_text(r) == "a😀b"
+    let .Some(y) = r.app.typed() else { assert false; return }
+    assert y.e.text == "a😀にほb"
+    assert y.mark == .Some((5, 11)) && y.t.caret == 11
+    assert r.app.dirty() && r.app.marks.len() >= before
+    assert r.app.scene.layers.any({ l => match l { .Text(t) => t.runs.any({ q => q.text == "a😀にほb" }), _ => false } })
+    r.input(.Commit { text: "日本" })
+    assert typed_text(r) == "a😀日本b" && r.app.preedit.is_none()
+    // An input method that stops takes its text back.
+    r.input(.Preedit { text: "x", cursor_start: 1, cursor_end: 1 })
+    r.input(.Preedit { text: "", cursor_start: 0, cursor_end: 0 })
+    assert typed_text(r) == "a😀日本b" && r.app.preedit.is_none()
+    // Saving in the middle of a composition keeps what is on the screen.
+    r.input(.Preedit { text: "語", cursor_start: 3, cursor_end: 3 })
+    r.app.act(.Save)
+    assert typed_text(r) == "a😀日本語b"
+    // The input method starts over, so it does not send the same text again.
+    assert r.app.edit.is_some() && r.app.preedit.is_none() && r.app.ime_restart
+}
+
+test "the input method learns where the caret is, in UTF-16 units" {
+    let r = typing("a😀b")
+    let .Some(c) = r.app.ime_cursor() else { assert false; return }
+    assert c.active == 1 && c.sel_start == 4 && c.sel_end == 4
+    let e = r.app.ed.doc.elements[0]
+    assert (c.x - e.x - e.w).abs() < 1.0 && c.y > e.y && c.h > 10.0
+    r.key(letter('a').key, ui.Mods { cmd: true })
+    let .Some(all) = r.app.ime_cursor() else { assert false; return }
+    assert all.sel_start == 0 && all.sel_end == 4
+    assert same_caret(.Some(all), all) && !same_caret(.Some(c), all) && !same_caret(.None, c)
+    // Another window or no text at all means no caret for it.
+    r.app.act(.OpenPalette)
+    assert r.app.ime_cursor().is_none()
+}
+
+test "dragging the side of a text wraps its paragraph" {
+    let r = typing("Several words that make one long line of text on the board")
+    r.key(.Escape, ui.Mods {})
+    let e = r.app.ed.doc.elements[0].clone()
+    assert e.lines().len() == 1
+    let side = pt(e.x + e.w, e.y + e.h / 2.0)
+    r.drag(side, pt(e.x + 200.0, side.y))
+    let n = r.app.ed.doc.elements[0].clone()
+    assert (n.wrap_width - 200.0).abs() < 1.0 && (n.w - 200.0).abs() < 1.0
+    assert n.lines().len() >= 3 && n.h > 2.5 * e.h
+    assert n.x == e.x && n.look.font_size == e.look.font_size
+    for l in n.lines() { assert text_width(n.text[l.from..l.to].trim(), n.look.font_family, n.look.font_size) <= 201.0 }
+    r.key(letter('z').key, ui.Mods { cmd: true })
+    assert r.app.ed.doc.elements[0].wrap_width == 0.0
+}
+
+test "a long pasted paragraph wraps by itself" {
+    let a = App { w: 1440.0, h: 900.0 }
+    let long = std.text.join(["word" for _ in 0..200], " ")
+    a.handle(.PasteText { text: long, at: pt(100.0, 100.0) })
+    let e = a.ed.doc.elements[0]
+    assert e.w <= 561.0 && e.lines().len() > 10
+    a.act(.Dismiss)
+    a.handle(.PasteText { text: "short", at: pt(100.0, 100.0) })
+    assert a.ed.doc.elements[1].wrap_width == 0.0
+}
+
+test "zooming keeps the text open" {
+    let r = typing("keep")
+    let cmd = ui.Mods { cmd: true }
+    let steps: Vec<(u8, f32)> = [('=', 1.25), ('-', 1.0), ('-', 0.75), ('0', 1.0)]
+    for (ch, zoom) in steps {
+        r.key(letter(ch).key, cmd)
+        assert r.app.ed.cam.zoom == zoom && r.app.edit.is_some()
+    }
+    r.click("bottom/zoom/in")
+    assert r.app.ed.cam.zoom == 1.25 && r.app.edit.is_some()
+    r.text(" going")
+    assert typed_text(r) == "keep going"
+}
+
+/// The words of the first element in the drawing at `path`, or none when it has no elements.
+priv fn saved_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let all = elements_in(path)
+    if all.is_empty() { .None } else { .Some(all[0].text.clone()) }
+}
+
+test "a save in the middle of a text keeps the caret and knows what is saved" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = "${std.sys.Fs.resolve(t.path())?}/plan.bdraw"
+        let cmd = ui.Mods { cmd: true }
+        let r = typing("hello")
+        r.app.current_path = .Some(file.clone())
+        r.key(letter('s').key, cmd)
+        r.settle()
+        assert saved_text(file) == .Some("hello")
+        assert r.app.edit.is_some() && !r.app.dirty()
+        r.text(" world")
+        assert typed_text(r) == "hello world" && r.app.dirty()
+        // Backspace takes a letter and not the element.
+        r.key(.Backspace, ui.Mods {})
+        assert typed_text(r) == "hello worl"
+        r.text("d")
+        r.key(letter('s').key, cmd)
+        r.settle()
+        assert saved_text(file) == .Some("hello world") && !r.app.dirty()
+        // To end the text changes nothing, and undo goes back to what the first save wrote.
+        r.key(.Escape, ui.Mods {})
+        assert r.app.edit.is_none() && !r.app.dirty()
+        r.app.act(.Undo)
+        assert typed_text(r) == "hello" && r.app.dirty()
+        r.app.act(.Undo)
+        assert r.app.ed.doc.elements.is_empty() && r.app.dirty()
+        r.app.act(.Redo)
+        r.app.act(.Redo)
+        assert typed_text(r) == "hello world" && !r.app.dirty()
+    }
+}
+
+test "a text that is emptied after a save counts as a change, and an empty one is not written" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = "${std.sys.Fs.resolve(t.path())?}/plan.bdraw"
+        let r = typing("hi")
+        r.app.current_path = .Some(file.clone())
+        r.app.act(.Save)
+        r.settle()
+        for _ in 0..2 { r.key(.Backspace, ui.Mods {}) }
+        assert typed_text(r) == "" && r.app.dirty()
+        r.app.act(.Save)
+        r.settle()
+        assert saved_text(file) == .None && r.app.edit.is_some() && !r.app.dirty()
+        r.text("back")
+        assert r.app.dirty()
+        for _ in 0..4 { r.key(.Backspace, ui.Mods {}) }
+        r.key(.Escape, ui.Mods {})
+        assert r.app.ed.doc.elements.is_empty() && !r.app.dirty()
+    }
+}
+
+test "a first save from inside a text comes back to it" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let r = typing("hello")
+        r.app.folder = dir.clone()
+        r.key(letter('s').key, ui.Mods { cmd: true })
+        r.settle()
+        assert r.app.overlay is .Files
+        // Escape closes the file window and not the text.
+        r.key(.Escape, ui.Mods {})
+        assert r.app.overlay is .None && r.app.edit.is_some()
+        r.key(letter('s').key, ui.Mods { cmd: true })
+        r.settle()
+        r.click("modal/frame/card/buttons/confirm")
+        r.settle()
+        assert saved_text("$dir/drawing.bdraw") == .Some("hello") && !r.app.dirty()
+        ui.dispatch_with(mut r.scene, mut r.app, .Refresh, draw, on)
+        r.show()
+        r.text(" world")
+        assert typed_text(r) == "hello world" && r.app.dirty()
+    }
+}

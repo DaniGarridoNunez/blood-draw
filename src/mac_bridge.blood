@@ -1,0 +1,52 @@
+/// What a Mac window can take and the toolkit does not pass on: dropped files and pictures, and
+/// the trackpad's pinch and two-finger double tap. `native/mac_bridge.h` documents the calls. On
+/// other systems there is never anything to take.
+namespace blood_draw
+
+pub extern service MacSys {
+    fn attach(extensions: [u8]) -> bool = "blood_draw_mac_attach"
+    fn detach() = "blood_draw_mac_detach"
+    fn next(mut x: f32, mut y: f32, mut amount: f32, mut payload_len: u64) -> u32 = "blood_draw_mac_next"
+    fn payload(mut out: [u8]) -> bool = "blood_draw_mac_payload"
+}
+
+pub const MAC_MAGNIFY: u32 = 1
+pub const MAC_SMART_ZOOM: u32 = 2
+pub const MAC_HOVER: u32 = 3
+pub const MAC_FILES: u32 = 4
+pub const MAC_PNG: u32 = 5
+
+/// Starts to listen on the open window for the files that the app reads.
+pub fn attach_mac() needs { MacSys } {
+    let endings: Vec<str> = []
+    for x in IMAGE_EXTENSIONS { endings.push(x.clone()) }
+    for x in BOARD_EXTENSIONS { endings.push(x.clone()) }
+    let _ = MacSys.attach(std.bytes.of_str(std.text.join(endings, " ")))
+}
+
+/// Everything that arrived since the last call, in order.
+pub fn mac_messages() -> Vec<Msg> needs { MacSys } {
+    let out: Vec<Msg> = []
+    loop {
+        let (x, y, amount): (f32, f32, f32) = (0.0, 0.0, 0.0)
+        let len: u64 = 0
+        let kind = MacSys.next(mut x, mut y, mut amount, mut len)
+        if kind == 0 { return out }
+        // One that is too large comes without its bytes.
+        let bytes: Vec<u8> = if len <= MAX_IMAGE_BYTES { Vec.filled<u8>(len, 0u8) } else { [] }
+        if len > 0 && len <= MAX_IMAGE_BYTES && !MacSys.payload(mut bytes.view_of_mut()) { continue }
+        if mac_message(kind, x, y, amount, len, move bytes) is .Some(m) { out.push(move m) }
+    }
+}
+
+/// One event of the bridge as a message for the app.
+pub fn mac_message(kind: u32, x: f32, y: f32, amount: f32, len: u64, move bytes: Vec<u8>) -> Option<Msg> {
+    match kind {
+        MAC_MAGNIFY => .Some(.Magnify { x, y, delta: amount })
+        MAC_SMART_ZOOM => .Some(.SmartZoom { x, y })
+        MAC_HOVER => .Some(.DropHover { active: amount > 0.0 })
+        MAC_FILES => .Some(.DropFiles { paths: [p.clone() for p in std.text.from_utf8_lossy(bytes).split("\0") if !p.is_empty()], x, y })
+        MAC_PNG => .Some(if len > MAX_IMAGE_BYTES { .Toast(ImageProblem.TooBig { bytes: len }.text("The dropped image")) } else { .DropPng { bytes, x, y } })
+        _ => .None
+    }
+}

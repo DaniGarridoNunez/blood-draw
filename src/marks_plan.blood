@@ -1,0 +1,182 @@
+/// The marks drawn over the scene: selection, handles, guides, marquee, caret and find results.
+/// They keep their size on screen at every zoom.
+namespace blood_draw
+
+priv const HANDLE_PT: f32 = 9.0
+priv const FRAME_PT: f32 = 1.25
+
+/// Splits its strokes into batches as they fill up.
+priv struct MarkList { batches: Vec<VectorBatch> = [], open: VectorBatch = VectorBatch {} }
+
+priv fn MarkList.add(mut m: MarkList, s: Stroke) {
+    if m.open.strokes.len() >= MAX_STROKES { m.batches.push(std.mem.replace(mut m.open, VectorBatch {})) }
+    m.open.strokes.push(s)
+}
+
+priv fn MarkList.line(mut m: MarkList, a: Pt, b: Pt, width: f32, ink: Ink) { m.add(Stroke { seg: Seg.line(a, b), width, ink }) }
+
+/// A closed frame around `box`, turned by `angle`.
+priv fn MarkList.frame(mut m: MarkList, box: Bounds, angle: f32, width: f32, ink: Ink) {
+    let c = box.corners(angle)
+    for i in 0..4 { m.line(c[i], c[(i + 1) % 4], width, ink) }
+}
+
+priv fn MarkList.dot(mut m: MarkList, at: Pt, size: f32, ink: Ink) { m.add(Stroke { seg: Seg.line(at, at), width: size, ink }) }
+
+/// A filled box: one square-cut stroke across the middle.
+priv fn MarkList.fill(mut m: MarkList, box: Bounds, angle: f32, ink: Ink) {
+    let c = box.center()
+    m.add(Stroke { seg: Seg.line(box.at(0.0, 0.5), box.at(1.0, 0.5)).rotate(c, angle), width: box.h, ink, round: false })
+}
+
+priv fn MarkList.handle(mut m: MarkList, at: Pt, angle: f32, line: Ink, face: Ink) {
+    let outer = Bounds { x: at.x - HANDLE_PT / 2.0, y: at.y - HANDLE_PT / 2.0, w: HANDLE_PT, h: HANDLE_PT }
+    m.fill(outer, angle, line)
+    m.fill(outer.inflate(-1.25), angle, face)
+}
+
+priv fn MarkList.round_handle(mut m: MarkList, at: Pt, line: Ink, face: Ink) {
+    m.dot(at, HANDLE_PT + 1.5, line)
+    m.dot(at, HANDLE_PT - 1.5, face)
+}
+
+pub fn plan_marks(a: App) -> Vec<VectorBatch> {
+    let m = MarkList {}
+    let line = accent(a.ed.prefs.theme)
+    let face = Ink.rgb(if a.ed.prefs.theme is .Dark { 0x1E1E24 } else { 0xFFFFFF })
+    let cam = a.ed.cam
+    if a.overlay is .Find {
+        // A ring around each match leaves its text as it is. The current one gets a thicker ring.
+        let found = a.matches()
+        for k in 0..found.len() {
+            if a.ed.doc.index_of(found[k]) is .Some(i) {
+                let now = k == a.pick
+                let ink = Ink.rgb(if a.ed.prefs.theme is .Dark { 0xFFC93C } else { 0xE08600 })
+                m.frame(a.found_box(i), 0.0, if now { 3.0 } else { 1.5 }, if now { ink } else { ink.fade(0.75) })
+            }
+        }
+    }
+    if a.bind_hint is .Some(id) && a.ed.doc.index_of(id) is .Some(i) {
+        for s in outline_marks(a.ed.doc.elements[i], cam) { m.add(Stroke { seg: s, width: 5.0, ink: line.fade(0.35) }) }
+    }
+    if a.typed() is .Some(y) { m.text_edit(a, y, line) } else { m.selection(a, line, face) }
+    let guide = Ink.rgb(0xFF4D6D)
+    for g in a.guides {
+        let from = cam.to_screen(g.a)
+        let to = cam.to_screen(g.b)
+        m.line(from, to, 1.0, guide)
+        m.dot(from, 4.0, guide)
+        m.dot(to, 4.0, guide)
+    }
+    if a.gesture is .Marquee { from, .. } {
+        let box = Bounds.between(cam.to_screen(from), a.pointer)
+        m.fill(box, 0.0, line.fade(0.08))
+        m.frame(box, 0.0, 1.0, line.fade(0.8))
+    }
+    if a.ed.tool is .Eraser && a.overlay is .None {
+        m.dot(a.pointer, 14.0, line.fade(0.35))
+        m.dot(a.pointer, 11.0, face)
+    }
+    if !m.open.strokes.is_empty() { m.batches.push(m.open.clone()) }
+    m.batches
+}
+
+/// Screen points between a match of Find and its ring.
+priv const FOUND_PAD: f32 = 7.0
+
+priv fn App.found_box(a: App, i: u64) -> Bounds { a.ed.cam.bounds_to_screen(a.ed.doc.elements[i].outer_bounds()).inflate(FOUND_PAD) }
+
+/// The light under the matches of Find. It lies below the drawing, so it never tints a text.
+pub fn plan_glow(a: App) -> Vec<VectorBatch> {
+    if !(a.overlay is .Find) { return [] }
+    let m = MarkList {}
+    for id in a.matches() { if a.ed.doc.index_of(id) is .Some(i) { m.fill(a.found_box(i), 0.0, Ink { r: 255, g: 201, b: 60, a: if a.ed.prefs.theme is .Dark { 0.16 } else { 0.30 } }) } }
+    if !m.open.strokes.is_empty() { m.batches.push(m.open.clone()) }
+    m.batches
+}
+
+priv fn outline_marks(e: Element, cam: Camera) -> Vec<Seg> {
+    let c = e.center()
+    let path = if e.kind is .Text {
+        let k = e.bounds().inflate(4.0).corners(0.0)
+        [Seg.line(k[i], k[(i + 1) % 4]) for i in 0..4]
+    } else { e.path() }
+    [cam.seg_to_screen(s.rotate(c, e.angle)) for s in path]
+}
+
+priv fn MarkList.selection(mut m: MarkList, a: App, line: Ink, face: Ink) {
+    let cam = a.ed.cam
+    let locked = a.ed.all_locked()
+    let ink = if locked { Ink.rgb(0x9A9AA5) } else { line }
+    if a.ed.selection.len() > 1 && a.ed.selection.len() <= 60 {
+        for e in a.ed.doc.elements {
+            if a.ed.selection.contains(e.id) { m.frame(cam.bounds_to_screen(e.bounds()).inflate(2.0), e.angle, 1.0, ink.fade(0.45)) }
+        }
+    }
+    let dragging = a.gesture is .Move { .. } | .Create { .. } | .Rotate { .. } | .Path { .. }
+    if a.ed.selection_frame() is .Some(f) {
+        m.frame(f.box, f.angle, FRAME_PT, ink)
+        if locked || dragging || !(a.ed.tool is .Select) { return }
+        if f.can_rotate {
+            m.line(f.at(.N), f.at(.Rotate), 1.0, ink.fade(0.6))
+            m.round_handle(f.at(.Rotate), ink, face)
+        }
+        for i in 0..8 {
+            let h = BOX_HANDLES[i]
+            if f.shows(h) { m.handle(f.at(h), f.angle, ink, face) }
+        }
+        return
+    }
+    let .Some(i) = a.ed.single() else { return }
+    let pts = a.ed.doc.elements[i].world_points()
+    if locked {
+        m.frame(cam.bounds_to_screen(a.ed.doc.elements[i].bounds()).inflate(SELECT_PAD), 0.0, FRAME_PT, ink)
+        return
+    }
+    if !dragging {
+        for (_ix, at) in a.ed.doc.elements[i].bend_handles(cam.zoom) {
+            // The ring keeps the dot visible on a line of the same color.
+            m.dot(cam.to_screen(at), HANDLE_PT + 1.0, face)
+            m.dot(cam.to_screen(at), HANDLE_PT - 2.0, ink)
+        }
+    }
+    for p in pts { m.round_handle(cam.to_screen(p), ink, face) }
+}
+
+/// The screen boxes of the bytes `from..to` of the open text, one for each line they touch.
+priv fn Typed.spans(y: Typed, cam: Camera, from: u64, to: u64) -> Vec<Bounds> {
+    if from >= to { return [] }
+    let e = y.e
+    if e.kind is .Frame {
+        let b = cam.bounds_to_screen(e.title_bounds(cam.zoom))
+        let x0 = text_width(e.text[0..from], .Normal, FRAME_TITLE_PT)
+        return [Bounds { x: b.x + x0, y: b.y, w: text_width(e.text[from..to], .Normal, FRAME_TITLE_PT), h: b.h }]
+    }
+    let out: Vec<Bounds> = []
+    let lines = e.lines()
+    for ix in 0..lines.len() {
+        let l = lines[ix]
+        if l.to < from || l.from > to { continue }
+        let o = e.line_origin(ix, lines.len(), l.w)
+        let x0 = e.width_between(l.from, std.num.max(from, l.from))
+        let x1 = e.width_between(l.from, std.num.min(to, l.to))
+        out.push(cam.bounds_to_screen(Bounds { x: o.x + x0, y: o.y, w: std.f32.max(x1 - x0, 2.0), h: e.look.font_size * LINE_HEIGHT }))
+    }
+    out
+}
+
+/// The caret, the selected text behind it, a line under what an input method still composes, and
+/// a quiet frame around the box being typed in.
+priv fn MarkList.text_edit(mut m: MarkList, a: App, y: Typed, line: Ink) {
+    let cam = a.ed.cam
+    let (from, to) = y.t.range()
+    for b in y.spans(cam, from, to) { m.fill(b, 0.0, line.fade(0.28)) }
+    if y.mark is .Some((first, end)) {
+        for b in y.spans(cam, first, end) { m.line(pt(b.x, b.bottom() - 1.0), pt(b.right(), b.bottom() - 1.0), 1.5, line) }
+    }
+    let c = y.caret_box(cam)
+    m.line(pt(c.x, c.y), pt(c.x, c.bottom()), if y.e.kind is .Frame { 1.5 } else { std.f32.clamp(cam.zoom * 1.6, 1.5, 3.0) }, line)
+    if y.e.kind is .Frame { m.frame(cam.bounds_to_screen(y.e.title_bounds(cam.zoom)).inflate(3.0), 0.0, 1.0, line.fade(0.5)) } else {
+        m.frame(cam.bounds_to_screen(if y.e.kind.is_linear() { y.e.text_area() } else { y.e.bounds() }).inflate(SELECT_PAD), if y.e.kind.is_linear() { 0.0 } else { y.e.angle }, 1.0, line.fade(0.45))
+    }
+}

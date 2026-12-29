@@ -1,0 +1,32 @@
+{
+  "fill-specializations" : [
+    { "value" : { "linear-gradient" : [ "srgb:1.00000,0.99600,0.98400,1.00000", "srgb:0.95300,0.92500,0.89400,1.00000" ] } },
+    { "appearance" : "dark", "value" : { "linear-gradient" : [ "srgb:0.17000,0.16500,0.19500,1.00000", "srgb:0.06300,0.06000,0.07500,1.00000" ] } }
+  ],
+  "groups" : [
+    {
+      "layers" : [ { "glass" : false, "image-name" : "light.svg", "name" : "light" } ],
+      "shadow" : { "kind" : "none", "opacity" : 0 },
+      "translucency" : { "enabled" : false, "value" : 0 }
+    },
+    {
+      "layers" : [ { "glass" : true, "image-name" : "drop.svg", "name" : "drop" } ],
+      "shadow" : { "kind" : "layer-color", "opacity" : 0.8 },
+      "translucency" : { "enabled" : false, "value" : 0 }
+    },
+    {
+      "layers" : [ { "glass" : true, "image-name" : "line.svg", "name" : "line" } ],
+      "shadow" : { "kind" : "layer-color", "opacity" : 0.5 },
+      "translucency" : { "enabled" : false, "value" : 0 }
+    },
+    {
+      "layers" : [
+        { "glass" : false, "image-name" : "board.svg", "name" : "board" },
+        { "glass" : false, "hidden-specializations" : [ { "value" : true }, { "appearance" : "dark", "value" : false } ], "image-name" : "halo.svg", "name" : "halo" }
+      ],
+      "shadow" : { "kind" : "none", "opacity" : 0 },
+      "translucency" : { "enabled" : false, "value" : 0 }
+    }
+  ],
+  "supported-platforms" : { "squares" : [ "macOS" ] }
+}

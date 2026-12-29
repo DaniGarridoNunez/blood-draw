@@ -1,0 +1,124 @@
+/// The bundled fonts as files. A window takes a font only from a path, so the program unpacks the
+/// copies it carries into the user's cache folder and checks them on every start.
+namespace blood_draw
+
+pub const FONT_COUNT: u64 = 5
+
+/// One bundled font: its file name, its size and the BLAKE3 digest of its bytes.
+pub struct FontFile { pub name: str, pub len: u64, pub blake3: str }
+
+/// The fonts in the order of `Faces`: hand, normal, medium, semibold and code.
+pub fn font_file(ix: u64) -> FontFile {
+    match ix {
+        0 => FontFile { name: FONT_HAND_FILE, len: FONT_HAND_LEN, blake3: FONT_HAND_BLAKE3 }
+        1 => FontFile { name: FONT_NORMAL_FILE, len: FONT_NORMAL_LEN, blake3: FONT_NORMAL_BLAKE3 }
+        2 => FontFile { name: FONT_MEDIUM_FILE, len: FONT_MEDIUM_LEN, blake3: FONT_MEDIUM_BLAKE3 }
+        3 => FontFile { name: FONT_SEMIBOLD_FILE, len: FONT_SEMIBOLD_LEN, blake3: FONT_SEMIBOLD_BLAKE3 }
+        _ => FontFile { name: FONT_CODE_FILE, len: FONT_CODE_LEN, blake3: FONT_CODE_BLAKE3 }
+    }
+}
+
+/// The bytes of a bundled font, or none when the program itself is damaged.
+pub fn font_bytes(ix: u64) -> Option<Vec<u8>> {
+    let raw = match ix {
+        0 => try read_base64(FONT_HAND_BASE64)
+        1 => try read_base64(FONT_NORMAL_BASE64)
+        2 => try read_base64(FONT_MEDIUM_BASE64)
+        3 => try read_base64(FONT_SEMIBOLD_BASE64)
+        _ => try read_base64(FONT_CODE_BASE64)
+    }
+    let .Some(bytes) = (move raw).ok() else { return .None }
+    if is_font(ix, bytes) { .Some(bytes) } else { .None }
+}
+
+/// Whether `bytes` are exactly font `ix`.
+pub fn is_font(ix: u64, bytes: [u8]) -> bool {
+    let want = font_file(ix)
+    bytes.len == want.len && std.enc.hex_32(std.hash.blake3(bytes)) == want.blake3
+}
+
+/// The folder for the app's own files that can be made again: `~/.cache/blood-draw`, or
+/// `~/Library/Caches/blood-draw` on a Mac. None without a home folder.
+pub fn cache_folder() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .MacOs { return home_folder("Library/Caches/blood-draw") }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(base) && base.starts_with("/") { return .Some("$base/blood-draw") }
+    home_folder(".cache/blood-draw")
+}
+
+/// The folder for settings: `~/.config/blood-draw`, or `~/Library/Application Support/blood-draw`.
+pub fn config_folder() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .MacOs { return home_folder("Library/Application Support/blood-draw") }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(base) && base.starts_with("/") { return .Some("$base/blood-draw") }
+    home_folder(".config/blood-draw")
+}
+
+priv fn home_folder(rest: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") { .Some(home) if home.starts_with("/") => .Some("$home/$rest"), _ => .None }
+}
+
+/// The name of the folder of unpacked fonts. It changes when a font changes, so two versions of
+/// the program do not overwrite each other's files.
+pub fn font_folder_name() -> str {
+    let all = ""
+    for i in 0..FONT_COUNT { all.push(font_file(i).blake3) }
+    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(all)))
+    "fonts-${digest[0..16]}"
+}
+
+/// Puts font `ix` into `folder` unless the same file is there already, and returns its path.
+pub fn unpack_font(folder: str, ix: u64) -> Option<str> needs { std.sys.Fs } {
+    let path = "$folder/${font_file(ix).name}"
+    if (try std.sys.Fs.read_regular_bounded(path, font_file(ix).len + 1)).ok() is .Some(have) && is_font(ix, have) { return .Some(path) }
+    let .Some(bytes) = font_bytes(ix) else { return .None }
+    let made = try {
+        std.sys.Fs.make_dir_all(folder)?
+        // The licenses travel with the fonts.
+        std.sys.Fs.write_atomic("$folder/OFL.txt", std.bytes.of_str(FONT_LICENSES))?
+        std.sys.Fs.write_atomic(path, bytes)?
+    }
+    if (move made).ok().is_some() { .Some(path) } else { .None }
+}
+
+/// Finds a file for every font: `$BLOOD_DRAW_ASSETS/fonts`, the copies in the cache folder,
+/// `assets/fonts` near the program or the working directory, or a folder in the temporary files.
+/// A font that is nowhere leaves an empty path, and the system font stands in for it.
+pub fn prepare_fonts() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let given: Option<str> = match std.sys.Env.var("BLOOD_DRAW_ASSETS") { .Some(dir) => .Some("$dir/fonts"), .None => .None }
+    let cache: Option<str> = match cache_folder() { .Some(dir) => .Some("$dir/${font_folder_name()}"), .None => .None }
+    let near: Vec<str> = ["./assets/fonts"]
+    if (try std.os.self_path()).ok() is .Some(exe) {
+        let dir = std.path.parent(exe) ?? "."
+        near.push("$dir/assets/fonts")
+        near.push("$dir/../Resources/fonts")
+    }
+    [find_font(i, given, cache, near) for i in 0..FONT_COUNT]
+}
+
+priv fn find_font(ix: u64, given: Option<str>, cache: Option<str>, near: [str]) -> str needs { std.sys.Fs, std.sys.Env } {
+    let name = font_file(ix).name
+    if given is .Some(dir) && is_file("$dir/$name") { return "$dir/$name" }
+    if cache is .Some(dir) && unpack_font(dir, ix) is .Some(path) { return path }
+    for dir in near { if is_file("$dir/$name") { return "$dir/$name" } }
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    unpack_font("$base/blood-draw-${std.sys.Env.var("USER") ?? "user"}/${font_folder_name()}", ix) ?? ""
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { match (try std.sys.Fs.stat(path)).ok() { .Some(s) => s.kind is .File, .None => false } }
+
+/// Registers the font files with a window. Every window needs this once.
+pub fn load_faces(mut sh: ui.Window, paths: [str]) -> Faces needs { ui.WindowHost } {
+    let ok = [i < paths.len() && !paths[i].is_empty() && sh.font(ui.FACE_USER + i.to_u8(), paths[i], 1u8) for i in 0..FONT_COUNT]
+    let base = Faces {}
+    Faces {
+        hand: if ok[0] { ui.FACE_USER } else { base.hand }
+        normal: if ok[1] { ui.FACE_USER + 1 } else { base.normal }
+        medium: if ok[2] { ui.FACE_USER + 2 } else { base.medium }
+        semibold: if ok[3] { ui.FACE_USER + 3 } else { base.semibold }
+        code: if ok[4] { ui.FACE_USER + 4 } else { base.code }
+    }
+}
+
+/// Whether every bundled font is in use.
+pub fn Faces.complete(f: Faces) -> bool {
+    f.hand >= ui.FACE_USER && f.normal >= ui.FACE_USER && f.medium >= ui.FACE_USER && f.semibold >= ui.FACE_USER && f.code >= ui.FACE_USER
+}

@@ -1,0 +1,431 @@
+/// Tests for opening, saving and inserting files, the file browser and the clipboard, on real
+/// folders that are removed afterwards.
+namespace blood_draw
+
+/// Does everything the app asked for, as the window's loop does, with the app's own file browser.
+priv fn settle(mut a: App) needs { ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    while !a.requests.is_empty() {
+        let work: Vec<Request> = []
+        std.mem.swap(mut work, mut a.requests)
+        for r in move work {
+            match a.work(move r) {
+                .Some(left) => match move left {
+                    .Ask(job) => a.open_picker(job)
+                    .Paste { at } => a.handle(.PasteOwn(at))
+                    _ => ()
+                }
+                .None => ()
+            }
+        }
+        a.handle(.Refresh)
+    }
+}
+
+/// Lets the app do its work and draws what came of it.
+pub fn Rig.settle(mut r: Rig) needs { ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    settle(mut r.app)
+    r.scene.invalidate()
+    r.show()
+}
+
+/// A folder with drawings, images, other files and folders.
+priv fn fill(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    std.sys.Fs.make_dir_all("$dir/shots")?
+    std.sys.Fs.make_dir_all("$dir/Archive")?
+    std.sys.Fs.write("$dir/photo.png", image.png_encode(quarters(64))?)?
+    std.sys.Fs.write("$dir/notes.txt", std.bytes.of_str("hello"))?
+    std.sys.Fs.write("$dir/.hidden.png", std.bytes.of_str("x"))?
+    std.sys.Fs.write("$dir/shots/deep.png", image.png_encode(quarters(32))?)?
+    std.sys.Fs.write("$dir/plan.bdraw", std.bytes.of_str(encode_board(demo_doc(), Prefs {}, Camera { x: 5.0, y: 6.0, zoom: 2.0 }, AssetStore {})))?
+}
+
+priv fn names(p: Picker) -> Vec<str> { [p.entries[i].name.clone() for i in p.shown()] }
+
+/// The path of row `name` in the file list below the root.
+priv fn row_path(p: Picker, name: str) -> ui.Id {
+    let list = ui.key("root").child("modal").child("frame").child("card").child("list").child("rows").child("file")
+    for i in 0..p.entries.len() { if p.entries[i].name == name { return list.index(i) } }
+    list
+}
+
+priv fn Rig.press_row(mut r: Rig, name: str) {
+    let .Some(at) = r.scene.rect_of(row_path(r.app.picker, name)) else { assert name == "not shown"; return }
+    r.press(pt(at.x + at.w / 2.0, at.y + at.h / 2.0))
+}
+
+test "the file browser walks folders, filters, and inserts a double-clicked image" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        fill(dir)?
+        let r = Rig.open(Options {})
+        r.app.folder = dir.clone()
+        r.app.act(.InsertImage)
+        r.settle()
+        assert r.app.overlay is .Files
+        assert r.app.picker.folder == dir
+        // Folders come first, then images. Other files wait behind the filter.
+        assert names(r.app.picker) == ["Archive", "shots", "photo.png"]
+        r.click("modal/frame/card/places/only-All")
+        assert names(r.app.picker) == ["Archive", "shots", "notes.txt", "photo.png", "plan.bdraw"]
+        r.click("modal/frame/card/places/only-Drawings")
+        assert names(r.app.picker) == ["Archive", "shots", "plan.bdraw"]
+        r.click("modal/frame/card/places/only-Images")
+
+        r.press_row("shots")
+        assert r.app.picker.folder == dir
+        r.press_row("shots")
+        r.settle()
+        assert r.app.picker.folder == "$dir/shots"
+        assert names(r.app.picker) == ["deep.png"]
+        r.click("modal/frame/card/crumbs/up")
+        r.settle()
+        assert r.app.picker.folder == dir
+
+        r.press_row("photo.png")
+        r.press_row("photo.png")
+        r.settle()
+        assert r.app.overlay is .None
+        assert r.app.ed.doc.elements.len() == 1
+        assert r.app.ed.doc.elements[0].kind is .Image
+        assert r.app.toast.starts_with("Inserted photo.png (")
+        assert r.app.toast.ends_with("· 64×64)")
+    }
+}
+
+test "the path bar goes to folders and opens files" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        fill(dir)?
+        let r = Rig.open(Options {})
+        r.app.folder = dir.clone()
+        r.app.act(.OpenFile)
+        r.settle()
+        r.app.handle(.Files(.Path("shots")))
+        r.app.handle(.Files(.EnterPath))
+        r.settle()
+        assert r.app.picker.folder == "$dir/shots"
+        r.app.handle(.Files(.Path("$dir/nothing here")))
+        r.app.handle(.Files(.EnterPath))
+        r.settle()
+        assert r.app.picker.error.starts_with("There is no file or folder")
+        assert r.app.overlay is .Files
+        r.app.handle(.Files(.Path("$dir/plan.bdraw")))
+        r.app.handle(.Files(.EnterPath))
+        r.settle()
+        assert r.app.overlay is .None
+        assert r.app.board_name == "plan.bdraw"
+        assert r.app.ed.doc.elements == demo_doc().elements
+        assert r.app.ed.cam == Camera { x: 5.0, y: 6.0, zoom: 2.0 }
+    }
+}
+
+test "arrow keys, Enter and Escape work in the file browser" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        fill(dir)?
+        let r = Rig.open(Options {})
+        r.app.folder = dir.clone()
+        r.app.act(.InsertImage)
+        r.settle()
+        r.click("modal/frame/card/path/field")
+        for _ in 0..2 { r.key(.Down, ui.Mods {}) }
+        assert r.app.picker.selected == .Some(1)
+        r.click("modal/frame/card/buttons/confirm")
+        r.settle()
+        assert r.app.picker.folder == "$dir/shots"
+        r.key(.Escape, ui.Mods {})
+        assert r.app.overlay is .None
+        assert r.app.ed.doc.elements.is_empty()
+    }
+}
+
+test "saving asks for a name once, adds the ending, and asks before it replaces a file" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        fill(dir)?
+        let r = Rig.open(Options { demo: true })
+        r.app.folder = dir.clone()
+        r.app.act(.SelectAll)
+        r.app.act(.Duplicate)
+        assert r.app.title() == "• Untitled — Blood Draw"
+        r.app.act(.Save)
+        r.settle()
+        assert r.app.overlay is .Files
+        r.app.handle(.Files(.Name("plan")))
+        r.scene.invalidate()
+        r.show()
+        r.click("modal/frame/card/buttons/confirm")
+        r.settle()
+        // It exists, so a question comes first.
+        assert r.app.overlay is .Replace && r.app.pending == .Some((FileJob.SaveAs, "$dir/plan.bdraw"))
+        assert r.app.dirty()
+        r.click("modal/frame/card/buttons/replace")
+        r.settle()
+        assert r.app.overlay is .None
+        assert !r.app.dirty()
+        assert r.app.current_path == .Some("$dir/plan.bdraw")
+        assert r.app.title() == "plan.bdraw — Blood Draw"
+
+        // From here on Save writes at once, and undo knows the saved state.
+        r.app.act(.Delete)
+        assert r.app.title() == "• plan.bdraw — Blood Draw"
+        r.app.act(.Undo)
+        assert !r.app.dirty()
+        r.app.act(.Redo)
+        r.app.act(.Save)
+        r.settle()
+        assert !r.app.dirty() && r.app.overlay is .None
+        assert decode_board(std.sys.Fs.read("$dir/plan.bdraw")?)?.doc.elements == r.app.ed.doc.elements
+        r.app.act(.SaveAs)
+        r.settle()
+        assert r.app.overlay is .Files
+        assert r.app.picker.name.value == "plan.bdraw"
+    }
+}
+
+test "a 22 MB image is inserted, saved and opened again byte for byte" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let file = test_bmp(3200, 2400)
+        std.sys.Fs.write("$dir/photo.bmp", file)?
+        let a = App { w: 1440.0, h: 900.0 }
+        a.load_image("$dir/photo.bmp", false)
+        assert a.toast == "Inserted photo.bmp (22 MB · 3200×2400)"
+        let e = a.ed.doc.elements[0].clone()
+        // It fills 55% of the window at most, keeps its shape, and sits in the middle.
+        assert (e.h - 495.0).abs() < 0.1 && (e.w - 660.0).abs() < 0.1
+        assert (e.center().x - a.ed.cam.view(a.w, a.h).center().x).abs() < 0.1
+        assert a.ed.selection.contains(e.id)
+        assert a.ed.history.undo.len() == 1
+
+        a.save_board("$dir/big.bdraw")
+        assert !a.failed
+        let b = App { w: 1440.0, h: 900.0 }
+        b.open_board("$dir/big.bdraw")
+        assert !b.failed
+        assert b.ed.doc.elements == a.ed.doc.elements
+        assert b.assets.assets[0].bytes == file
+        assert b.assets.assets[0].name == "photo.bmp"
+    }
+}
+
+test "files that cannot be read give a message and change nothing" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        fill(dir)?
+        std.sys.Fs.write("$dir/fake.png", std.bytes.of_str("not a picture"))?
+        std.sys.Fs.write("$dir/huge.png", Vec.filled<u8>(MAX_IMAGE_BYTES + 1, 7u8))?
+        let a = App { w: 1440.0, h: 900.0 }
+        for (name, says) in [("fake.png", "fake.png is not an image"), ("huge.png", "The limit is 32 MB"), ("none.png", "it does not exist")] {
+            a.failed = false
+            a.load_image("$dir/$name", false)
+            assert a.failed
+            assert a.toast.contains(says)
+        }
+        a.open_board("$dir/notes.txt")
+        assert a.toast == "notes.txt is not a Blood Draw or Excalidraw file"
+        assert a.ed.doc.elements.is_empty() && a.assets.assets.is_empty()
+        a.save_board("$dir/no/such/folder.bdraw")
+        assert a.toast.starts_with("folder.bdraw was not saved")
+        assert a.current_path == .None
+    }
+}
+
+test "the image buttons flip, turn, reset and replace as single undo steps" {
+    let a = App { w: 1440.0, h: 900.0 }
+    a.take_image("wide.png", image.png_encode(image.Image { w: 40, h: 20, pixels: Vec.filled<u8>(3200, 200u8) })?, false)
+    let id = a.ed.doc.elements[0].id
+    let c = a.ed.doc.elements[0].center()
+    assert a.ed.doc.elements[0].w == 40.0
+    a.act(.Flip(.Horizontal))
+    a.act(.Flip(.Vertical))
+    assert a.ed.doc.elements[0].flip_h && a.ed.doc.elements[0].flip_v
+    a.act(.RotateQuarter)
+    assert (a.ed.doc.elements[0].angle - std.f32.HALF_PI).abs() < 0.0001
+    a.act(.ToggleImageBorder)
+    assert a.ed.doc.elements[0].image_border
+    assert a.ed.history.undo.len() == 5
+    a.ed.edit_images { mut e => e.set_bounds(Bounds { x: 0.0, y: 0.0, w: 300.0, h: 300.0 }) }
+    a.act(.ResetImage)
+    assert a.ed.doc.elements[0].w == 40.0 && a.ed.doc.elements[0].h == 20.0
+    // Another picture keeps the place and the width.
+    a.take_image("square.png", image.png_encode(quarters(16))?, true)
+    assert a.ed.doc.elements.len() == 1
+    assert a.ed.doc.elements[0].id == id
+    assert a.ed.doc.elements[0].w == 40.0 && a.ed.doc.elements[0].h == 40.0
+    while !a.ed.history.undo.is_empty() { a.act(.Undo) }
+    assert a.ed.doc.elements.is_empty()
+    a.act(.Redo)
+    assert (a.ed.doc.elements[0].center().x - c.x).abs() < 0.001
+}
+
+test "opening a drawing over unsaved work asks first" {
+    let a = App { w: 1440.0, h: 900.0 }
+    a.take_image("a.png", image.png_encode(quarters(16))?, false)
+    a.act(.OpenFile)
+    assert a.overlay is .Unsaved(.Open)
+    assert a.requests.is_empty()
+    a.act(.GoWithoutSaving)
+    assert a.requests == [Request.Ask(.Open)]
+}
+
+test "answers of dialog programs are told apart" {
+    let ok = std.sys.Exit.Code { code: 0 }
+    let one = std.sys.Exit.Code { code: 1 }
+    assert dialog_answer(ok, "/home/me/a b.png\n", "") == .Paths(["/home/me/a b.png"])
+    assert dialog_answer(ok, "\n", "") == .Cancelled
+    assert dialog_answer(one, "", "") == .Cancelled
+    assert dialog_answer(one, "", "cannot open display: :0") == .Unavailable
+    assert dialog_answer(std.sys.Exit.Code { code: 127 }, "", "") == .Unavailable
+    let a = App {}
+    a.answer(.Open, .Cancelled)
+    assert a.overlay is .None && a.requests.is_empty()
+    a.answer(.Open, .Unavailable)
+    assert a.overlay is .Files
+    // The system only asked about the name as it was typed, so the full one is checked again.
+    a.answer(.ExportSvg, .Paths(["/tmp/flow"]))
+    assert a.requests[a.requests.len() - 1] == .Check { job: .ExportSvg, path: "/tmp/flow.svg" }
+}
+
+test "copied files are found in a list of addresses" {
+    assert uri_paths("# comment\r\nfile:///home/me/My%20Photo.png\r\nhttps://example.com/a.png\r\n") == ["/home/me/My Photo.png"]
+    assert uri_paths("file://localhost/tmp/a.png") == ["/tmp/a.png"]
+    assert uri_paths("").is_empty()
+}
+
+test "file names keep their ending when they are shortened" {
+    assert with_extension("flow", "png") == "flow.png"
+    assert with_extension("flow.PNG", "png") == "flow.PNG"
+    assert with_extension("flow.v2", "bdraw") == "flow.v2.bdraw"
+    assert clip_name("short.png", 20) == "short.png"
+    let long = clip_name("a very long name of a holiday photo.png", 20)
+    assert long.ends_with("to.png") && long.contains("…")
+}
+
+/// Puts a program made of shell lines into `dir`.
+priv fn fake_program(dir: str, name: str, lines: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name", std.bytes.of_str("#!/bin/sh\n$lines\n"))?
+    let c = std.sys.command("/bin/chmod")
+    c.args = ["755", "$dir/$name"]
+    let _ = std.sys.run_bytes(c, 1000)?
+}
+
+@target(os: "linux")
+test "Linux dialogs and clipboards go through the programs of the desktop" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let png = image.png_encode(quarters(16))?
+        std.sys.Fs.write("$dir/clip", png)?
+        fake_program(dir, "zenity", "echo \"$$@\" > $dir/asked; echo '/home/me/My Plan.bdraw'")?
+        fake_program(dir, "wl-paste", "case \"$$*\" in *image/png*) /bin/cat $dir/clip;; *) exit 1;; esac")?
+        fake_program(dir, "wl-copy", "/bin/cat > $dir/copied")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", dir)
+            // Without a screen nothing is started.
+            assert dialog_command(.Open, "/tmp", "").is_none()
+            assert clipboard_image() == .None
+            std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-0")
+            let .Some(c) = dialog_command(.SaveAs, "/home/me", "plan.bdraw") else { assert false; return }
+            let .Some(child) = start_dialog(c) else { assert false; return }
+            assert finish_dialog(move child) == .Paths(["/home/me/My Plan.bdraw"])
+            let asked = std.sys.Fs.read_text("$dir/asked")?
+            assert asked.contains("--save") && asked.contains("--filename=/home/me/plan.bdraw") && asked.contains("*.bdraw")
+            assert clipboard_image() == .Png(png.clone())
+            assert clipboard_put_png(png)
+            assert std.sys.Fs.read("$dir/copied")? == png
+        }
+    }
+}
+
+test "the Mac dialogs and clipboard are used through the desktop package" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/Users/me/a.png"]))
+        assert ask_mac(.InsertImage, "/Users/me", "") == .Paths(["/Users/me/a.png"])
+        assert ask_mac(.InsertImage, "", "") == .Cancelled
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/Users/me/plan.bdraw"))
+        assert ask_mac(.SaveAs, "/Users/me", "plan.bdraw") == .Paths(["/Users/me/plan.bdraw"])
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+        assert ask_mac(.Open, "", "") == .Unavailable
+        let asked = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert asked[0].allowed_extensions == IMAGE_EXTENSIONS.to_vec()
+    }
+}
+
+test "a held Enter key never replaces a file from the save window" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let old = std.bytes.of_str("the old file")
+        for job in [FileJob.SaveAs, .ExportSvg] {
+            let path = "$dir/plan.${job.extension()}"
+            std.sys.Fs.write(path, old)?
+            let r = Rig.open(Options { demo: true })
+            r.app.export.format = .Svg
+            r.app.folder = dir.clone()
+            r.app.open_picker(job)
+            r.settle()
+            r.app.handle(.Files(.Name("plan")))
+            r.redraw()
+            let asked = false
+            for _ in 0..6 {
+                r.key(.Enter, ui.Mods {})
+                r.settle()
+                ui.dispatch_with(mut r.scene, mut r.app, .Refresh, draw, on)
+                r.show()
+                if r.app.overlay is .Replace { asked = true }
+                assert std.sys.Fs.read(path)? == old
+            }
+            assert asked && r.app.overlay is .None && r.app.pending.is_none()
+            // The next dialog still starts in the same folder.
+            assert r.app.start_folder(job) == dir
+        }
+    }
+}
+
+test "folders of relative paths are remembered as whole ones" {
+    provide { ui.desktop.Host.Memory, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        fill(dir)?
+        let here = std.sys.Fs.resolve(".")?
+        let up = std.text.join([".." for x in here.split("/") if !x.is_empty()], "/")
+        let near = "$up$dir/shots/.."
+        let a = App { w: 1440.0, h: 900.0 }
+        a.open_board("$near/plan.bdraw")
+        let _ = a.load_image("$near/shots/deep.png", false)
+        assert !a.failed
+        assert a.user_prefs().last_board_dir == dir && a.user_prefs().last_image_dir == "$dir/shots"
+        a.folder = ""
+        assert a.save_board("$near/shots/../copy.bdraw")
+        assert a.folder == dir
+        assert folder_of("plan.bdraw") == .Some(here) && folder_of("/plan.bdraw") == .Some("/")
+        // What an older version wrote is not taken over.
+        let b = App {}
+        b.take_prefs(UserPrefs { last_board_dir: ".", last_image_dir: "shots" })
+        assert b.folder.is_empty() && b.image_folder.is_empty()
+    }
+}
+
+test "a file window that lost its rows does not take a stale one" {
+    let a = App {}
+    a.picker = Picker { job: .InsertImage, folder: "/tmp", entries: [FileEntry { name: "a.png", folder: false }], marked: [0, 5], selected: .Some(5) }
+    a.overlay = .Files
+    a.pick_file(.Confirm)
+    assert a.requests == [Request.LoadImage { path: "/tmp/a.png", replace: false }]
+}

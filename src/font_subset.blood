@@ -1,0 +1,294 @@
+/// Cuts a TrueType font down to the characters a drawing uses, so an SVG can carry its fonts.
+/// Hinting, kerning and ligatures are left out: the board draws and measures without them too.
+namespace blood_draw
+
+priv struct Table { tag: str, from: u64, len: u64 }
+
+/// The tables of a font file, checked to lie inside it. None when it is not a TrueType font.
+priv fn font_tables(f: [u8]) -> Option<Vec<Table>> {
+    if f.len < 12 { return .None }
+    let count = std.bytes.load_u16_be(f, 4).to_u64()
+    if f.len < 12 + 16 * count { return .None }
+    let out: Vec<Table> = []
+    for i in 0..count {
+        let at = 12 + 16 * i
+        let from = std.bytes.load_u32_be(f, at + 8).to_u64()
+        let len = std.bytes.load_u32_be(f, at + 12).to_u64()
+        if from + len > f.len { return .None }
+        out.push(Table { tag: std.text.from_utf8_lossy(f[at..at + 4]), from, len })
+    }
+    .Some(out)
+}
+
+priv fn table_of(f: [u8], tables: [Table], tag: str) -> Option<Vec<u8>> {
+    for t in tables { if t.tag == tag { return .Some(f[t.from..t.from + t.len].to_vec()) } }
+    .None
+}
+
+/// The glyph of a character below U+10000 in a format 4 map, or 0.
+priv fn glyph_of(map: [u8], ch: u32) -> u64 {
+    if ch > 0xFFFF { return 0 }
+    let twice = std.bytes.load_u16_be(map, 6).to_u64()
+    let i: u64 = 0
+    while i < twice {
+        let end = std.bytes.load_u16_be(map, 14 + i).to_u32()
+        if ch > end {
+            i += 2
+            continue
+        }
+        let start = std.bytes.load_u16_be(map, 16 + twice + i).to_u32()
+        if ch < start { return 0 }
+        let delta = std.bytes.load_u16_be(map, 16 + 2 * twice + i).to_u64()
+        let slot = 16 + 3 * twice + i
+        let offset = std.bytes.load_u16_be(map, slot).to_u64()
+        if offset == 0 { return (ch.to_u64() + delta) & 0xFFFF }
+        let at = slot + offset + 2 * (ch - start).to_u64()
+        if at + 2 > map.len { return 0 }
+        let g = std.bytes.load_u16_be(map, at).to_u64()
+        return if g == 0 { 0 } else { (g + delta) & 0xFFFF }
+    }
+    0
+}
+
+/// The Unicode map in format 4, which every font of this app has.
+priv fn unicode_map(cmap: [u8]) -> Option<Vec<u8>> {
+    if cmap.len < 4 { return .None }
+    for i in 0..std.bytes.load_u16_be(cmap, 2).to_u64() {
+        let at = 4 + 8 * i
+        if at + 8 > cmap.len { return .None }
+        let from = std.bytes.load_u32_be(cmap, at + 4).to_u64()
+        let ours = std.bytes.load_u16_be(cmap, at) == 3 && std.bytes.load_u16_be(cmap, at + 2) == 1
+        if !ours || from + 16 > cmap.len || std.bytes.load_u16_be(cmap, from) != 4 { continue }
+        let len = std.bytes.load_u16_be(cmap, from + 2).to_u64()
+        if from + len <= cmap.len { return .Some(cmap[from..from + len].to_vec()) }
+    }
+    .None
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u64) {
+    push_u16(mut out, (v >> 16) & 0xFFFF)
+    push_u16(mut out, v & 0xFFFF)
+}
+
+priv fn put_u16(mut out: Vec<u8>, at: u64, v: u64) {
+    out[at] = ((v >> 8) & 255).to_u8()
+    out[at + 1] = (v & 255).to_u8()
+}
+
+priv fn put_u32(mut out: Vec<u8>, at: u64, v: u64) {
+    put_u16(mut out, at, (v >> 16) & 0xFFFF)
+    put_u16(mut out, at + 2, v & 0xFFFF)
+}
+
+/// Bits of a part in a glyph made of other glyphs.
+priv const WIDE_ARGS: u64 = 0x1
+priv const ONE_SCALE: u64 = 0x8
+priv const MORE_PARTS: u64 = 0x20
+priv const TWO_SCALES: u64 = 0x40
+priv const FULL_MATRIX: u64 = 0x80
+priv const HAS_CODE: u64 = 0x100
+
+/// Copies the outline `g` without its hinting. The parts of a composite get their new numbers
+/// from `numbers`, which grows by the parts that are not in it yet.
+priv fn copy_glyph(g: [u8], mut numbers: Map<u64, u64>, mut order: Vec<u64>, mut out: Vec<u8>) -> bool {
+    if g.len == 0 { return true }
+    if g.len < 12 { return false }
+    let contours = std.bytes.load_i16_be(g, 0)
+    if contours >= 0 {
+        let ends = 10 + 2 * contours.to_u64()
+        if ends + 2 > g.len { return false }
+        let code = std.bytes.load_u16_be(g, ends).to_u64()
+        if ends + 2 + code > g.len { return false }
+        for i in 0..ends { out.push(g[i]) }
+        push_u16(mut out, 0)
+        for i in ends + 2 + code..g.len { out.push(g[i]) }
+        return true
+    }
+    for i in 0..10 { out.push(g[i]) }
+    let at: u64 = 10
+    loop {
+        if at + 4 > g.len { return false }
+        let bits = std.bytes.load_u16_be(g, at).to_u64()
+        let part = std.bytes.load_u16_be(g, at + 2).to_u64()
+        let rest: u64 = if bits & WIDE_ARGS != 0 { 4 } else { 2 }
+        rest += if bits & ONE_SCALE != 0 { 2 } else if bits & TWO_SCALES != 0 { 4 } else if bits & FULL_MATRIX != 0 { 8 } else { 0 }
+        if at + 4 + rest > g.len { return false }
+        if !numbers.contains(part) {
+            numbers.insert(part, order.len())
+            order.push(part)
+        }
+        push_u16(mut out, bits & 0xFEFF)
+        push_u16(mut out, numbers.lookup(part) ?? 0)
+        for i in at + 4..at + 4 + rest { out.push(g[i]) }
+        at += 4 + rest
+        if bits & MORE_PARTS == 0 { return true }
+    }
+}
+
+/// A map from characters to glyphs in format 4, one piece for each run of both.
+priv fn build_cmap(pairs: [(u32, u64)]) -> Vec<u8> {
+    let runs: Vec<(u64, u64, u64)> = []
+    for (ch, glyph) in pairs {
+        let c = ch.to_u64()
+        if !runs.is_empty() {
+            let (from, to, first) = runs[runs.len() - 1]
+            if c == to + 1 && glyph == first + (c - from) {
+                runs[runs.len() - 1] = (from, c, first)
+                continue
+            }
+        }
+        runs.push((c, c, glyph))
+    }
+    // The format asks for a last piece at U+FFFF. It maps to glyph 0.
+    runs.push((0xFFFF, 0xFFFF, 0))
+    let n = runs.len()
+    let power: u64 = 1
+    let log: u64 = 0
+    while power * 2 <= n {
+        power *= 2
+        log += 1
+    }
+    let out: Vec<u8> = []
+    push_u16(mut out, 0)
+    push_u16(mut out, 1)
+    push_u16(mut out, 3)
+    push_u16(mut out, 1)
+    push_u32(mut out, 12)
+    push_u16(mut out, 4)
+    push_u16(mut out, 16 + 8 * n)
+    push_u16(mut out, 0)
+    push_u16(mut out, 2 * n)
+    push_u16(mut out, 2 * power)
+    push_u16(mut out, log)
+    push_u16(mut out, 2 * (n - power))
+    for (_, to, _) in runs { push_u16(mut out, to) }
+    push_u16(mut out, 0)
+    for (from, _, _) in runs { push_u16(mut out, from) }
+    for (from, _, first) in runs { push_u16(mut out, (0x10000 + first - from) & 0xFFFF) }
+    for _ in 0..n { push_u16(mut out, 0) }
+    out
+}
+
+priv fn checksum(b: [u8]) -> u64 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let word: u64 = 0
+        for k in 0..4 { word = (word << 8) | (if i + k < b.len { b[i + k].to_u64() } else { 0 }) }
+        sum = (sum + word) & 0xFFFFFFFF
+        i += 4
+    }
+    sum
+}
+
+/// Puts the tables together, sorted by name, with their checksums.
+priv fn build_font(tables: [(str, Vec<u8>)]) -> Vec<u8> {
+    let n = tables.len
+    let power: u64 = 1
+    let log: u64 = 0
+    while power * 2 <= n {
+        power *= 2
+        log += 1
+    }
+    let out: Vec<u8> = []
+    push_u32(mut out, 0x00010000)
+    push_u16(mut out, n)
+    push_u16(mut out, 16 * power)
+    push_u16(mut out, log)
+    push_u16(mut out, 16 * (n - power))
+    let from = 12 + 16 * n
+    let head: u64 = 0
+    for (tag, body) in tables {
+        if tag == "head" { head = from }
+        for b in std.bytes.of_str(tag) { out.push(b) }
+        push_u32(mut out, checksum(body))
+        push_u32(mut out, from)
+        push_u32(mut out, body.len())
+        from += (body.len() + 3) / 4 * 4
+    }
+    for (_, body) in tables {
+        for b in body { out.push(b) }
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    let whole = checksum(out)
+    put_u32(mut out, head + 8, (0x1B1B0AFBA - whole) & 0xFFFFFFFF)
+    out
+}
+
+/// The font `f` with only the glyphs for `chars`. Characters it lacks are left to the fonts of the
+/// reader. None when `f` is not a font this can read, or when it has none of them.
+pub fn subset_font(f: [u8], chars: Set<u32>) -> Option<Vec<u8>> {
+    let .Some(tables) = font_tables(f) else { return .None }
+    let .Some(cmap) = table_of(f, tables, "cmap") else { return .None }
+    let .Some(map) = unicode_map(cmap) else { return .None }
+    let .Some(glyf) = table_of(f, tables, "glyf") else { return .None }
+    let .Some(loca) = table_of(f, tables, "loca") else { return .None }
+    let .Some(hmtx) = table_of(f, tables, "hmtx") else { return .None }
+    let .Some(head_old) = table_of(f, tables, "head") else { return .None }
+    let .Some(hhea_old) = table_of(f, tables, "hhea") else { return .None }
+    let .Some(maxp_old) = table_of(f, tables, "maxp") else { return .None }
+    let .Some(names) = table_of(f, tables, "name") else { return .None }
+    let .Some(os2) = table_of(f, tables, "OS/2") else { return .None }
+    if head_old.len() < 54 || hhea_old.len() < 36 || maxp_old.len() < 6 { return .None }
+
+    let sorted: Vec<u32> = [c for c in chars.items_view()]
+    sorted.sort()
+    // Glyph 0 stands for a missing character and has to come first.
+    let order: Vec<u64> = [0]
+    let numbers: Map<u64, u64> = Map.new()
+    numbers.insert(0, 0)
+    let pairs: Vec<(u32, u64)> = []
+    for c in sorted {
+        let g = glyph_of(map, c)
+        if g == 0 { continue }
+        if !numbers.contains(g) {
+            numbers.insert(g, order.len())
+            order.push(g)
+        }
+        pairs.push((c, numbers.lookup(g) ?? 0))
+    }
+    if pairs.is_empty() { return .None }
+
+    let wide = std.bytes.load_u16_be(head_old, 50) == 1
+    let glyphs = std.bytes.load_u16_be(maxp_old, 4).to_u64()
+    let metrics = std.bytes.load_u16_be(hhea_old, 34).to_u64()
+    let entry: u64 = if wide { 4 } else { 2 }
+    if loca.len() < (glyphs + 1) * entry || metrics == 0 || hmtx.len() < 4 * metrics + 2 * (glyphs - std.num.min(glyphs, metrics)) { return .None }
+
+    let new_glyf: Vec<u8> = []
+    let new_loca: Vec<u8> = []
+    let new_hmtx: Vec<u8> = []
+    let i: u64 = 0
+    // `order` grows while parts of composites turn up.
+    while i < order.len() {
+        let g = order[i]
+        i += 1
+        if g >= glyphs { return .None }
+        let (from, to) = if wide { (std.bytes.load_u32_be(loca, 4 * g).to_u64(), std.bytes.load_u32_be(loca, 4 * g + 4).to_u64()) } else { (2 * std.bytes.load_u16_be(loca, 2 * g).to_u64(), 2 * std.bytes.load_u16_be(loca, 2 * g + 2).to_u64()) }
+        if from > to || to > glyf.len() { return .None }
+        push_u32(mut new_loca, new_glyf.len())
+        if !copy_glyph(glyf[from..to], mut numbers, mut order, mut new_glyf) { return .None }
+        while new_glyf.len() % 4 != 0 { new_glyf.push(0) }
+        // Glyphs after the last full entry share its width.
+        push_u16(mut new_hmtx, std.bytes.load_u16_be(hmtx, 4 * std.num.min(g, metrics - 1)).to_u64())
+        push_u16(mut new_hmtx, std.bytes.load_u16_be(hmtx, if g < metrics { 4 * g + 2 } else { 4 * metrics + 2 * (g - metrics) }).to_u64())
+    }
+    push_u32(mut new_loca, new_glyf.len())
+
+    let head = head_old
+    put_u32(mut head, 8, 0)
+    put_u16(mut head, 50, 1)
+    let hhea = hhea_old
+    put_u16(mut hhea, 34, order.len())
+    let maxp = maxp_old
+    put_u16(mut maxp, 4, order.len())
+    // Version 3 has no glyph names.
+    let post: Vec<u8> = Vec.filled<u8>(32, 0u8)
+    put_u32(mut post, 0, 0x00030000)
+    .Some(build_font([("OS/2", os2), ("cmap", build_cmap(pairs)), ("glyf", new_glyf), ("head", head), ("hhea", hhea), ("hmtx", new_hmtx), ("loca", new_loca), ("maxp", maxp), ("name", names), ("post", post)]))
+}

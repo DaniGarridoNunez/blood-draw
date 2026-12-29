@@ -1,0 +1,267 @@
+/// Tests for image files: reading, sharing, scaling, turning, and which ones the window holds.
+namespace blood_draw
+
+/// A 24-bit BMP with a color ramp, large enough to stand for a photo from a good camera.
+pub fn test_bmp(w: u32, h: u32) -> Vec<u8> {
+    let row = (w * 3 + 3) / 4 * 4
+    let out = Vec.with_capacity<u8>((row * h + 54).to_u64())
+    out.push('B')
+    out.push('M')
+    for v in [row * h + 54, 0u32, 54, 40, w, h, 1 + (24 << 16), 0, row * h, 2835, 2835, 0, 0] {
+        for shift in [0u32, 8, 16, 24] { out.push(((v >> shift) & 255).to_u8()) }
+    }
+    // Rows go from the bottom to the top, and pixels are blue, green, red.
+    for up in 0..h {
+        let green = ((h - 1 - up) * 255 / h).to_u8()
+        for x in 0..w {
+            out.push(64)
+            out.push(green)
+            out.push((x * 255 / w).to_u8())
+        }
+        for _ in w * 3..row { out.push(0) }
+    }
+    out
+}
+
+/// A picture whose four quarters are red, green, blue and white, row by row.
+pub fn quarters(side: u32) -> image.Image {
+    let px: Vec<u8> = []
+    for y in 0..side {
+        for x in 0..side {
+            let c: [u8; 4] = if y < side / 2 { if x < side / 2 { [255, 0, 0, 255] } else { [0, 255, 0, 255] } } else if x < side / 2 { [0, 0, 255, 255] } else { [255, 255, 255, 255] }
+            for k in 0..4 { px.push(c[k]) }
+        }
+    }
+    image.Image { w: side, h: side, pixels: px }
+}
+
+/// The color at a point given in shares of the width and height.
+pub fn color_at(m: view image.Image, x: f32, y: f32) -> u32 {
+    let at = ((y * m.h.to_f32()).to_u64() * m.w.to_u64() + (x * m.w.to_f32()).to_u64()) * 4
+    (m.pixels[at].to_u32() << 16) + (m.pixels[at + 1].to_u32() << 8) + m.pixels[at + 2].to_u32()
+}
+
+pub fn alpha_at(m: view image.Image, x: f32, y: f32) -> u8 {
+    m.pixels[((y * m.h.to_f32()).to_u64() * m.w.to_u64() + (x * m.w.to_f32()).to_u64()) * 4 + 3]
+}
+
+priv const RED: u32 = 0xFF0000
+priv const GREEN: u32 = 0x00FF00
+priv const BLUE: u32 = 0x0000FF
+priv const WHITE: u32 = 0xFFFFFF
+
+/// The four quarter colors, row by row.
+priv fn corners(m: view image.Image) -> [u32; 4] { [color_at(m, 0.25, 0.25), color_at(m, 0.75, 0.25), color_at(m, 0.25, 0.75), color_at(m, 0.75, 0.75)] }
+
+test "a 22 MB image is read, shown at 2048 pixels, turned, and kept as it was" {
+    let file = test_bmp(3200, 2400)
+    assert file.len() > 21 * 1024 * 1024 && file.len() < 24 * 1024 * 1024
+    let copy = file.clone()
+    let s = AssetStore {}
+    let id = s.add_checked("photo.bmp", move file)?
+    let .Some(a) = s.get(id) else { assert false; return }
+    assert a.w == 3200 && a.h == 2400
+    assert a.format is .Bmp
+    assert a.bytes == copy
+    {
+        let .Some(m) = s.display(id) else { assert false; return }
+        assert m.w == 2048 && m.h == 1536
+        let c = color_at(m, 0.5, 0.5)
+        assert (c >> 16) > 120 && (c >> 16) < 135
+        assert ((c >> 8) & 255) > 120 && ((c >> 8) & 255) < 135
+        assert (c & 255) == 64
+    }
+    // A quarter turn swaps the sides, and the dark left edge ends at the top.
+    let e = Element { kind: .Image, w: 320.0, h: 240.0, angle: std.f32.HALF_PI }
+    let .Some(t) = s.render(e.variant(id, 1024.0, false)) else { assert false; return }
+    assert t.w == 768 && t.h == 1024
+    assert (color_at(t, 0.5, 0.05) >> 16) < 20
+    assert (color_at(t, 0.5, 0.95) >> 16) > 235
+    // The same file again is the same asset, under any name.
+    assert s.add_checked("copy.bmp", move copy)? == id
+    assert s.assets.len() == 1
+}
+
+test "every image format is read" {
+    let m = quarters(16)
+    let png = image.png_encode(m)?
+    let files: Vec<(str, Vec<u8>, image.Format)> = [
+        ("a.png", png, .Png)
+        ("a.jpg", image.jpeg_encode(m, 90)?, .Jpeg)
+        ("a.qoi", image.qoi_encode(m)?, .Qoi)
+        ("a.tga", image.tga_encode(m)?, .Tga)
+        ("a.tiff", image.tiff_encode(m)?, .Tiff)
+        ("a.bmp", test_bmp(16, 16), .Bmp)
+        ("a.gif", read_base64("R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs=")?, .Gif)
+        ("a.webp", read_base64("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==")?, .Webp)
+    ]
+    let s = AssetStore {}
+    let count: u64 = 0
+    for (name, bytes, format) in move files {
+        let id = s.add_checked(name, move bytes)?
+        count += 1
+        let .Some(a) = s.get(id) else { assert false; return }
+        assert a.format == format
+        assert has_extension(name, IMAGE_EXTENSIONS)
+    }
+    assert s.assets.len() == count
+}
+
+test "bad files are refused with a reason and leave nothing behind" {
+    let s = AssetStore {}
+    let png = image.png_encode(quarters(64))?
+    let cut = Vec.with_capacity<u8>(64)
+    for i in 0..png.len() / 2 { cut.push(png[i]) }
+    assert (try s.add_checked("cut.png", move cut)) == .Err(ImageProblem.Damaged)
+    assert (try s.add_checked("notes.txt", std.bytes.of_str("just some text"))) == .Err(ImageProblem.Unsupported)
+    assert (try s.add_checked("empty.png", [])).ok().is_none()
+    let huge = Vec.filled<u8>(MAX_IMAGE_BYTES + 1, 0u8)
+    assert (try s.add_checked("huge.png", move huge)) == .Err(ImageProblem.TooBig { bytes: MAX_IMAGE_BYTES + 1 })
+    // Only the header is needed to see that a picture is too large.
+    let wide = test_bmp(4, 4)
+    wide[18] = 0
+    wide[19] = 0x40
+    wide[22] = 0
+    wide[23] = 0x40
+    assert (try s.add_checked("wide.bmp", move wide)) == .Err(ImageProblem.TooManyPixels { w: 16384, h: 16384 })
+    assert s.assets.is_empty()
+    assert ImageProblem.TooBig { bytes: 40 * 1024 * 1024 }.text("a.png") == "a.png is 40 MB. The limit is 32 MB"
+}
+
+test "sizes are written for people" {
+    assert size_text(12) == "12 B"
+    assert size_text(142 * 1024) == "142 KB"
+    assert size_text(19293798) == "18.4 MB"
+    assert size_text(32 * 1024 * 1024) == "32 MB"
+}
+
+test "flips and turns move the right corners" {
+    let m = quarters(64)
+    assert corners(flipped(m, Mirror { h: true })) == [GREEN, RED, WHITE, BLUE]
+    assert corners(flipped(m, Mirror { v: true })) == [BLUE, WHITE, RED, GREEN]
+    let quarter = turned(m, 64.0, 64.0, std.f32.HALF_PI, Mirror {}, 0.0)
+    assert quarter.w == 64 && quarter.h == 64
+    assert corners(quarter) == [BLUE, RED, WHITE, GREEN]
+    // The flip comes first, as when a flipped picture is turned on the board.
+    assert corners(turned(m, 64.0, 64.0, std.f32.HALF_PI, Mirror { h: true }, 0.0)) == [WHITE, GREEN, BLUE, RED]
+}
+
+test "a turned image has soft, clear surroundings and round corners" {
+    let m = quarters(200)
+    let t = turned(m, 200.0, 200.0, std.f32.HALF_PI / 2.0, Mirror {}, 0.0)
+    assert t.w == 283 && t.h == 283
+    assert alpha_at(t, 0.05, 0.05) == 0
+    assert alpha_at(t, 0.5, 0.5) == 255
+    assert color_at(t, 0.5, 0.2) == RED
+    let soft: u64 = 0
+    for i in 0..t.pixels.len() / 4 { if t.pixels[4 * i + 3] > 0 && t.pixels[4 * i + 3] < 255 { soft += 1 } }
+    assert soft > 400
+    let round = turned(m, 200.0, 200.0, 0.0, Mirror {}, 40.0)
+    assert round.w == 200
+    assert alpha_at(round, 0.01, 0.01) == 0
+    assert alpha_at(round, 0.5, 0.0) == 255
+}
+
+/// `jpeg` with an EXIF block that asks for orientation `o`.
+priv fn with_orientation(jpeg: [u8], o: u8) -> Vec<u8> {
+    let out = jpeg[0..2].to_vec()
+    for b in [0xFFu8, 0xE1, 0, 34, 'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, o, 0, 0, 0, 0, 0, 0] { out.push(b) }
+    for i in 2..jpeg.len { out.push(jpeg[i]) }
+    out
+}
+
+test "a photo from a phone held upright stands upright" {
+    let wide = image.Image { w: 64, h: 32, pixels: [] }
+    for y in 0..32 { for x in 0..64 { for v in if x < 32 { [255u8, 0, 0, 255] } else { [0u8, 0, 255, 255] } { wide.pixels.push(v) } } }
+    let jpeg = image.jpeg_encode(wide, 95)?
+    assert jpeg_orientation(jpeg) == 1
+    let file = with_orientation(jpeg, 6)
+    assert jpeg_orientation(file) == 6
+    let s = AssetStore {}
+    let id = s.add_checked("phone.jpg", move file)?
+    let .Some(a) = s.get(id) else { assert false; return }
+    assert a.w == 32 && a.h == 64
+    let .Some(m) = s.display(id) else { assert false; return }
+    assert m.w == 32 && m.h == 64
+    // Turned clockwise, the left side is on top.
+    assert (color_at(m, 0.5, 0.2) >> 16) > 200
+    assert (color_at(m, 0.5, 0.8) & 255) > 200
+}
+
+test "a small image on the screen uses a small bitmap" {
+    let s = AssetStore {}
+    let id = s.add_checked("photo.bmp", test_bmp(1600, 1200))?
+    let e = Element { kind: .Image, w: 100.0, h: 75.0 }
+    let small = e.variant(id, 100.0, false)
+    assert small.edge == 256
+    let .Some(m) = s.render(small) else { assert false; return }
+    assert m.w >= 256 && m.w < 1600
+    assert e.variant(id, 900.0, false).edge == 1024
+    assert e.variant(id, 9000.0, false).edge == DISPLAY_EDGE
+    // The window cannot round corners, so a rounded one has them in its pixels.
+    let .Some(round) = s.render(e.variant(id, 900.0, false)) else { assert false; return }
+    assert round.w == 1024 && round.h == 768
+    assert alpha_at(round, 0.0, 0.0) == 0 && alpha_at(round, 0.5, 0.0) == 255
+    e.look.edges = .Sharp
+    let .Some(sharp) = s.render(e.variant(id, 900.0, false)) else { assert false; return }
+    assert alpha_at(sharp, 0.0, 0.0) == 255
+    // While it is being turned a coarser one is enough.
+    e.angle = 0.4
+    assert e.variant(id, 9000.0, true).edge == DRAFT_EDGE
+}
+
+priv fn key_of(n: u64) -> VariantKey { VariantKey { asset: n } }
+
+/// Shows `keys` for one frame as the window does, and returns how many textures were dropped.
+priv fn show(mut c: TextureCache, keys: [VariantKey], bytes: u64) -> Vec<ui.ImageId> {
+    let gone: Vec<ui.ImageId> = []
+    for k in c.begin_frame(keys) {
+        let .Some(old) = c.make_room(bytes) else { break }
+        gone.append_move(move old)
+        c.put(k, ui.ImageId { raw: k.asset.to_u32() + 1000 }, bytes)
+    }
+    gone
+}
+
+test "the longest unused textures make room for new ones" {
+    let c = TextureCache {}
+    for n in 0..MAX_TEXTURES { assert show(mut c, [key_of(n)], 1000).is_empty() }
+    assert c.len() == MAX_TEXTURES
+    // Number 0 is used again, so number 1 is now the oldest.
+    assert show(mut c, [key_of(0)], 1000).is_empty()
+    let gone = show(mut c, [key_of(5000)], 1000)
+    assert gone == [ui.ImageId { raw: 1001 }]
+    assert c.len() == MAX_TEXTURES
+    assert c.bytes == MAX_TEXTURES * 1000
+    assert !c.find(key_of(0)).is_none()
+    assert c.find(key_of(1)).is_none()
+}
+
+test "a frame never drops what it shows itself" {
+    let c = TextureCache {}
+    let many = [key_of(n) for n in 0..300]
+    assert show(mut c, many, 1000).is_empty()
+    assert c.len() == MAX_TEXTURES
+    for n in 0..MAX_TEXTURES { assert !c.find(key_of(n)).is_none() }
+    assert show(mut c, many, 1000).is_empty()
+}
+
+test "large textures are limited by their memory" {
+    let c = TextureCache {}
+    let each: u64 = 16 * 1024 * 1024
+    for n in 0..100 { let _ = show(mut c, [key_of(n)], each) }
+    assert c.bytes <= MAX_TEXTURE_BYTES
+    assert c.len() == MAX_TEXTURE_BYTES / each
+    assert !c.find(key_of(99)).is_none()
+}
+
+test "textures of a removed image are given back" {
+    let s = AssetStore {}
+    let id = s.add_checked("a.png", image.png_encode(quarters(16))?)?
+    let c = TextureCache {}
+    let _ = show(mut c, [VariantKey { asset: id }, VariantKey { asset: id, flip_h: true }], 500)
+    assert c.forget_missing(s).is_empty()
+    s.retain(Set.new())
+    assert c.forget_missing(s).len() == 2
+    assert c.len() == 0 && c.bytes == 0
+}

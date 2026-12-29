@@ -1,0 +1,76 @@
+/// The sample board behind `--demo`: a small service architecture that uses every kind of element.
+namespace blood_draw
+
+priv fn shape(mut d: Doc, kind: ElementKind, at: Bounds, text: str, look: Look) -> u64 {
+    let e = Element { kind, look: Look { text_align: .Center, ..look }, text: text.clone() }
+    e.set_bounds(at)
+    e.fit_text()
+    d.add(e)
+}
+
+priv fn label(mut d: Doc, at: Pt, text: str, look: Look) {
+    let e = Element { kind: .Text, x: at.x, y: at.y, look, text: text.clone() }
+    let x = e.x
+    e.fit_text()
+    e.x = x
+    let _ = d.add(e)
+}
+
+priv fn connect(mut d: Doc, from: u64, to: u64, look: Look) {
+    let e = Element { kind: .Arrow, look, start_binding: .Some(from), end_binding: .Some(to), points: [Pt {}, pt(1.0, 1.0)] }
+    let _ = d.add(e)
+}
+
+priv fn area(x: f32, y: f32, w: f32, h: f32) -> Bounds { Bounds { x, y, w, h } }
+
+pub fn demo_doc() -> Doc {
+    let d = Doc {}
+    let ink = Look { font_size: FONT_M }
+    let blue = Look { stroke_color: 0x1971C2, fill_color: .Some(0xA5D8FF), ..ink }
+    let green = Look { stroke_color: 0x237A35, fill_color: .Some(0xB2F2BB), ..ink }
+    let red = Look { stroke_color: 0xE03131, fill_color: .Some(0xFFC9C9), ..ink }
+    let violet = Look { stroke_color: 0x9C36B5, fill_color: .Some(0xEEBEFA), ..ink }
+    let amber = Look { stroke_color: 0xA85200, fill_color: .Some(0xFFEC99), ..ink }
+
+    let _ = shape(mut d, .Frame, area(-20.0, 40.0, 960.0, 560.0), "Checkout architecture", ink)
+    label(mut d, pt(20.0, 62.0), "How an order moves", Look { font_size: FONT_XL, ..ink })
+
+    let client = shape(mut d, .Rectangle, area(20.0, 250.0, 150.0, 90.0), "Web client", Look { fill_style: .Solid, ..blue })
+    let gate = shape(mut d, .Diamond, area(250.0, 215.0, 190.0, 160.0), "Signed in?", amber)
+    let auth = shape(mut d, .Ellipse, area(260.0, 460.0, 170.0, 100.0), "Auth", red)
+    let orders = shape(mut d, .Rectangle, area(540.0, 140.0, 170.0, 90.0), "Orders API", green)
+    let pay = shape(mut d, .Rectangle, area(540.0, 350.0, 170.0, 90.0), "Payments", Look { fill_style: .CrossHatch, ..violet })
+    let store = shape(mut d, .Ellipse, area(780.0, 225.0, 140.0, 130.0), "Postgres", Look { fill_style: .Solid, ..green })
+
+    connect(mut d, client, gate, ink)
+    connect(mut d, gate, auth, Look { stroke_style: .Dashed, ..red })
+    connect(mut d, gate, orders, ink)
+    connect(mut d, gate, pay, ink)
+    connect(mut d, orders, store, Look { end_head: .Triangle, ..green })
+    connect(mut d, pay, store, Look { start_head: .Dot, end_head: .Triangle, ..violet })
+    label(mut d, pt(362.0, 405.0), "no", Look { font_size: FONT_S, ..red })
+    label(mut d, pt(462.0, 200.0), "yes", Look { font_size: FONT_S, ..ink })
+
+    label(mut d, pt(540.0, 510.0), "POST /orders\n{ \"items\": 3 }", Look { font_family: .Code, font_size: FONT_S, stroke_color: 0x1971C2, ..ink })
+    let rule = Element { kind: .Line, look: Look { stroke_style: .Dotted, stroke_color: 0x1971C2, start_head: .None, end_head: .None, ..ink } }
+    rule.set_world_points([pt(540.0, 492.0), pt(700.0, 492.0)])
+    let _ = d.add(rule)
+
+    let _ = shape(mut d, .StickyNote, area(985.0, 60.0, 180.0, 180.0), "Retry payments with an idempotency key", Look { fill_color: .Some(0xFFEC99), ..ink })
+    let _ = shape(mut d, .StickyNote, area(985.0, 270.0, 180.0, 150.0), "Ship behind a flag first", Look { fill_color: .Some(0xA5D8FF), ..ink })
+    let tilt = shape(mut d, .Rectangle, area(1000.0, 470.0, 150.0, 80.0), "", Look { fill_style: .Hachure, roughness: .Cartoonist, ..red })
+    if d.index_of(tilt) is .Some(i) { d.elements[i].angle = -0.16 }
+    label(mut d, pt(1036.0, 497.0), "v2 ready", Look { stroke_color: 0xE03131, ..ink })
+
+    let wave: Vec<Pt> = []
+    for i in 0..40 {
+        let t = i.to_f32() / 39.0
+        wave.push(pt(24.0 + t * 280.0, 122.0 + 5.0 * std.f32.sin(t * 22.0)))
+    }
+    let swash = Element { kind: .Freedraw, look: Look { stroke_color: 0xE03131, stroke_width: .Medium, ..ink } }
+    swash.set_world_points(wave)
+    let _ = d.add(swash)
+
+    d.refresh_bindings()
+    d
+}

@@ -1,0 +1,450 @@
+/// The movable panel that styles what is selected or what the active tool draws next.
+namespace blood_draw
+
+priv const PANEL_W: f32 = 244.0
+priv const INNER_W: f32 = 218.0
+priv const OPTION: f32 = 32.0
+priv fn App.panel_gap(a: App) -> f32 { if a.h < 660.0 { 5.0 } else { 10.0 } }
+priv const TITLE_H: f32 = 19.0
+
+/// Which groups of controls apply to the selection, or to the tool when nothing is selected.
+@derive(Copy, Eq, Show)
+pub struct Facets {
+    pub stroke: bool = false
+    /// A stroke width. Text and notes have a color but no line.
+    pub width: bool = false
+    pub fill: bool = false
+    pub shape: bool = false
+    pub rough: bool = false
+    pub edges: bool = false
+    pub heads: bool = false
+    pub text: bool = false
+    pub align_text: bool = false
+    pub image: bool = false
+    /// An image with a frame border, which takes a stroke color and width.
+    pub bordered: bool = false
+}
+
+pub fn Facets.add(mut f: Facets, kind: ElementKind, has_text: bool) {
+    if kind is .Image | .Frame { return }
+    f.stroke = true
+    f.width = f.width || kind.is_shape() || kind.has_points()
+    f.fill = f.fill || kind.is_shape() || kind is .StickyNote
+    f.shape = f.shape || kind.is_shape()
+    f.rough = f.rough || kind.is_shape() || kind.is_linear()
+    f.edges = f.edges || kind is .Rectangle | .Diamond || kind.is_linear()
+    f.heads = f.heads || kind is .Arrow
+    f.text = f.text || kind is .Text | .StickyNote || has_text
+    f.align_text = f.align_text || kind is .Text || (has_text && kind.has_text() && !kind.is_linear())
+}
+
+pub fn Facets.of(a: App) -> Facets {
+    let f = Facets {}
+    if a.ed.selection.is_empty() {
+        if a.ed.tool.makes() is .Some(kind) { f.add(kind, false) }
+        return f
+    }
+    for e in a.ed.doc.elements {
+        if !a.ed.selection.contains(e.id) { continue }
+        f.add(e.kind, !e.text.is_empty() || a.is_editing(e.id))
+        f.image = f.image || e.kind is .Image
+        f.bordered = f.bordered || e.image_border
+    }
+    if f.bordered {
+        f.stroke = true
+        f.width = true
+    }
+    f
+}
+
+pub fn App.is_editing(a: App, id: u64) -> bool { match a.edit { .Some(t) => t.id == id, .None => false } }
+
+pub fn shows_inspector(a: App) -> bool {
+    if a.gesture is .Marquee { .. } { return false }
+    !a.ed.selection.is_empty() || a.ed.tool.makes().is_some()
+}
+
+/// Lays controls out from the top and knows how tall they are, so the panel can scroll when the
+/// window is too short for them.
+priv fn panel_height(f: Facets, selected: u64, gap: f32) -> f32 {
+    let block = TITLE_H + OPTION + gap
+    let h: f32 = 0.0
+    if f.image { h += (if selected == 1 { INFO_H + gap } else { 0.0 }) + 2.0 * block }
+    if f.stroke { h += TITLE_H + SWATCH + gap }
+    if f.fill { h += TITLE_H + SWATCH + gap }
+    if f.shape { h += block }
+    if f.rough { h += block }
+    if f.width && !f.shape { h += block }
+    if f.edges && !f.heads { h += block }
+    if f.heads { h += 3.0 * block }
+    if f.text { h += 2.0 * block }
+    h += 22.0 + gap
+    if selected > 0 && !f.edges { h += block }
+    if selected > 1 { h += block }
+    if selected > 2 { h += block }
+    h - gap
+}
+
+priv const PANEL_HEADER: f32 = 43.0
+priv const PANEL_FOOTER: f32 = 43.0
+
+priv fn App.panel_x(a: App) -> f32 { if a.panel_left { EDGE } else { a.w - EDGE - PANEL_W } }
+
+priv fn App.panel_frame(a: App) -> f32 {
+    26.0 + PANEL_HEADER + (if a.ed.selection.is_empty() { 0.0 } else { PANEL_FOOTER })
+}
+
+priv fn panel_heading(a: App) -> str {
+    if a.ed.selection.is_empty() { return a.ed.tool.label() }
+    let .Some(i) = a.ed.single() else { return "${a.ed.selection.len()} selected" }
+    let kind = a.ed.doc.elements[i].kind
+    for t in TOOLBAR { if t.makes() == .Some(kind) { return t.label() } }
+    "Selection"
+}
+
+/// Room the controls of the inspector have between its top and the bottom bar.
+priv fn App.panel_room(a: App, s: Skin) -> f32 { std.f32.max(a.dock_y() - s.top() - 60.0 - 14.0 - a.panel_frame(), 80.0) }
+
+/// The box of the inspector while it is too tall for the window and scrolls.
+pub fn App.scrolling_panel(a: App) -> Option<Bounds> {
+    if a.ed.prefs.zen_mode || !shows_inspector(a) { return .None }
+    let s = Skin.of(a)
+    let room = a.panel_room(s)
+    if panel_height(Facets.of(a), a.ed.selection.len(), a.panel_gap()) <= room { return .None }
+    .Some(Bounds { x: a.panel_x(), y: s.top() + 60.0, w: PANEL_W, h: room + a.panel_frame() })
+}
+
+pub fn draw_inspector(a: App, s: Skin, mut v: ui.View<Msg>) {
+    let f = Facets.of(a)
+    let count = a.ed.selection.len()
+    let look = a.ed.shown_look()
+    let top = s.top() + 60.0
+    let room = a.panel_room(s)
+    let need = panel_height(f, count, a.panel_gap())
+    v.col("inspector", ui.Box { style: corner(mut v, a.panel_x(), top), ..ui.Box.fill() }) { v =>
+        v.col("card", ui.Box { style: s.card(mut v, 12.0, false), w: .Fixed { pt: PANEL_W }, h: .Hug }) { v =>
+            v.row("heading", ui.Box { align: .Center, gap: 4.0, ..ui.Box.fixed(INNER_W, 32.0) }) { v =>
+                words(mut v, "name", panel_heading(a), 15.0, s.faces.semibold, s.text)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                if count > 0 { s.icon_button(mut v, "fit", "Zoom to selection", .Fit, OPTION, OPTION, .Idle, .ZoomSelection) }
+                s.icon_button(mut v, "side", if a.panel_left { "Move inspector right" } else { "Move inspector left" }, .Side(a.panel_left), OPTION, OPTION, .Idle, .MoveInspector)
+            }
+            rule(s, mut v, "header-rule")
+            if need <= room { v.col("body", ui.Box { gap: a.panel_gap(), ..ui.Box.fixed(INNER_W, need) }) { v => inspector_body(a, s, f, look, count, mut v) } } else {
+                v.scroll("body", ui.Box { gap: a.panel_gap(), ..ui.Box.fixed(INNER_W, room) }) { v => inspector_body(a, s, f, look, count, mut v) }
+            }
+            if count > 0 { panel_actions(a, s, count, mut v) }
+        }
+        absorb(mut v, need > room)
+    }
+    if need > room { scroll_marks(s, mut v, "scroll-marks", a.panel_scroll, ui.Rect.new(a.panel_x() + 1.0, top + 13.0 + PANEL_HEADER, PANEL_W - 2.0, room)) }
+}
+
+/// A titled group of controls.
+@inline
+priv fn section(s: Skin, mut v: ui.View<Msg>, key: str, title: str, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug }) { v =>
+        let font = ui.Font.sized(11.5, s.faces.medium)
+        v.text_box("title", title, .Fill, .Fixed { pt: TITLE_H }, v.style(ui.Style { font, color: .Some(s.muted) }))
+        let well = if key == "stroke" || key == "fill" { ui.Color.clear() } else { s.field }
+        v.row("row", ui.Box { style: v.style(ui.Style { bg: .Some(well), radius: 8.0 }), gap: 4.0, align: .Center, ..ui.Box.hug() }) { v => body(mut v) }
+    }
+}
+
+/// Two half-width groups next to each other.
+@inline
+priv fn pair(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { gap: 4.0, w: .Fixed { pt: INNER_W }, h: .Hug }) { v => body(mut v) }
+}
+
+priv const HALF: f32 = 107.0
+
+/// One choice of a group: an icon that sets one property of the look.
+priv fn option(s: Skin, mut v: ui.View<Msg>, key: str, label: str, icon: Icon, on: bool, edit: LookEdit) {
+    s.icon_button(mut v, key, label, icon, OPTION, OPTION, if on { .Active } else { .Idle }, .Set(edit))
+}
+
+priv const SWATCH: f32 = 25.0
+
+/// The row of swatches. Eight of them fit next to each other.
+@inline
+priv fn swatches(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) { v.row("swatches", ui.Box { gap: 2.0, align: .Center, ..ui.Box.hug() }) { v => body(mut v) } }
+
+/// Opens the window for a color of one's own. It shows that color when it is in use.
+priv fn custom_swatch(a: App, s: Skin, mut v: ui.View<Msg>, slot: ColorSlot) {
+    let own: Option<u32> = match a.slot_color(slot) { .Some(c) if !slot.offers(c) => .Some(c), _ => .None }
+    let style = v.style(ui.Style { radius: 7.0, border_w: if own.is_some() { 2.0 } else { 0.0 }, border: .Some(s.accent), bg: .Some(ui.Color.clear()), hover_bg: .Some(s.hover) })
+    v.col("custom", ui.Box { style, justify: .Center, ..ui.Box.fixed(SWATCH, SWATCH).with_align(.Center) }) { v =>
+        v.on_click(.Do(.OpenColor(slot)))
+        v.describe_label("More colors and hex code")
+        if own is .Some(c) {
+            let face = v.style(ui.Style { bg: .Some(Ink.themed(c, a.ed.prefs.theme).color()), radius: 4.0, border_w: 1.0, border: .Some(s.text.with_alpha(0.14)) })
+            v.rect("face", ui.Box { style: face, ..ui.Box.fixed(14.0, 14.0) })
+        } else { draw_icon(mut v, .Plus, s.muted, 16.0) }
+    }
+}
+
+priv fn swatch(s: Skin, mut v: ui.View<Msg>, ix: u64, label: str, color: Option<Ink>, on: bool, edit: LookEdit) {
+    let ring = v.style(ui.Style {
+        radius: 7.0
+        border_w: if on { 2.0 } else { 0.0 }
+        border: .Some(s.accent)
+        hover_bg: .Some(s.hover)
+        bg: .Some(ui.Color.clear())
+    })
+    v.col_ix(ix, ui.Box { style: ring, justify: .Center, ..ui.Box.fixed(SWATCH, SWATCH).with_align(.Center) }) { v =>
+        v.on_click(.Do(.Set(edit)))
+        v.describe_label(label)
+        let side: f32 = if on { 17.0 } else { 21.0 }
+        if color is .Some(c) {
+            let face = v.style(ui.Style { bg: .Some(c.color()), radius: 12.0, border_w: 1.0, border: .Some(s.text.with_alpha(0.14)) })
+            v.rect("face", ui.Box { style: face, ..ui.Box.fixed(side, side) })
+        } else {
+            v.canvas_static("face", ui.Size { w: side, h: side }) { mut c => paint_checker(mut c, side, s) }
+        }
+    }
+}
+
+/// The checker that stands for no color.
+priv fn paint_checker(mut c: ui.canvas.Ctx, side: f32, s: Skin) {
+    let cell = side / 4.0
+    let st = ui.canvas.StrokeStyle { width: cell, ink: s.muted.with_alpha(0.38) }
+    for row in 0..4 {
+        for col in 0..2 {
+            let x = (col * 2 + row % 2).to_f32() * cell
+            let y = (row.to_f32() + 0.5) * cell
+            c.line(ui.canvas.Pt { x, y }, ui.canvas.Pt { x: x + cell, y }, st)
+        }
+    }
+}
+
+/// The names of the stroke and the fill swatches.
+priv const COLOR_NAMES: [(str, str); 6] = [("Black", "Red"), ("Red", "Green"), ("Green", "Blue"), ("Blue", "Yellow"), ("Amber", "Violet"), ("Violet", "Gray")]
+
+priv fn inspector_body(a: App, s: Skin, f: Facets, look: Look, count: u64, mut v: ui.View<Msg>) {
+    let theme = a.ed.prefs.theme
+    if f.image { image_options(a, s, f, look, count, mut v) }
+    if f.stroke {
+        section(s, mut v, "stroke", if f.text && !f.rough { "Text color" } else { "Stroke" }, INNER_W) { v =>
+            swatches(mut v) { v =>
+                for i in 0..6 {
+                    let c = STROKE_SWATCHES[i]
+                    swatch(s, mut v, i, COLOR_NAMES[i].0, .Some(Ink.themed(c, theme)), look.stroke_color == c, .Stroke(c))
+                }
+                custom_swatch(a, s, mut v, .Stroke)
+            }
+        }
+    }
+    if f.fill {
+        section(s, mut v, "fill", "Fill color", INNER_W) { v =>
+            let fill = a.shown_fill()
+            let notes = a.only_notes()
+            swatches(mut v) { v =>
+                // A note always has a color of its own.
+                if !notes { swatch(s, mut v, 0, "Transparent", .None, fill.is_none(), .Fill(.None)) }
+                for i in 0..6 {
+                    let c = FILL_SWATCHES[i]
+                    let shown = if notes { Ink.note(c, theme) } else { Ink.themed(c, theme) }
+                    swatch(s, mut v, i + 1, COLOR_NAMES[i].1, .Some(shown), fill == .Some(c), .Fill(.Some(c)))
+                }
+                custom_swatch(a, s, mut v, .Fill)
+            }
+        }
+    }
+    if f.shape {
+        pair(mut v, "fill-width") { v =>
+            section(s, mut v, "style", "Fill pattern", HALF) { v =>
+                option(s, mut v, "hachure", "Hachure", .Fill(.Hachure), look.fill_style is .Hachure, .FillStyle(.Hachure))
+                option(s, mut v, "cross", "Cross-hatch", .Fill(.CrossHatch), look.fill_style is .CrossHatch, .FillStyle(.CrossHatch))
+                option(s, mut v, "solid", "Solid", .Fill(.Solid), look.fill_style is .Solid, .FillStyle(.Solid))
+            }
+            width_options(s, look, mut v)
+        }
+    }
+    if f.width && !f.shape { pair(mut v, "width-only") { v => width_options(s, look, mut v) } }
+    if f.rough {
+        pair(mut v, "dash-rough") { v =>
+            section(s, mut v, "dash", "Stroke style", HALF) { v =>
+                option(s, mut v, "solid", "Solid line", .Dash(.Solid), look.stroke_style is .Solid, .Dash(.Solid))
+                option(s, mut v, "dashed", "Dashed line", .Dash(.Dashed), look.stroke_style is .Dashed, .Dash(.Dashed))
+                option(s, mut v, "dotted", "Dotted line", .Dash(.Dotted), look.stroke_style is .Dotted, .Dash(.Dotted))
+            }
+            section(s, mut v, "rough", "Roughness", HALF) { v =>
+                option(s, mut v, "architect", "Architect", .Rough(.Architect), look.roughness is .Architect, .Rough(.Architect))
+                option(s, mut v, "artist", "Artist", .Rough(.Artist), look.roughness is .Artist, .Rough(.Artist))
+                option(s, mut v, "cartoonist", "Cartoonist", .Rough(.Cartoonist), look.roughness is .Cartoonist, .Rough(.Cartoonist))
+            }
+        }
+    }
+    if f.heads {
+        section(s, mut v, "start-head", "Start of arrow", INNER_W) { v =>
+            for i in 0..5 {
+                let h = HEADS[i]
+                option(s, mut v, head_label(h), head_label(h), .StartHead(h), look.start_head == h, .StartHead(h))
+            }
+        }
+        section(s, mut v, "end-head", "End of arrow", INNER_W) { v =>
+            for i in 0..5 {
+                let h = HEADS[i]
+                option(s, mut v, head_label(h), head_label(h), .EndHead(h), look.end_head == h, .EndHead(h))
+            }
+        }
+    }
+    if f.text { text_options(s, f, look, mut v) }
+    opacity_slider(s, look.opacity, mut v)
+    if f.edges || count > 0 {
+        v.row("order", ui.Box { gap: 10.0, w: .Fill, h: .Hug }) { v =>
+            if f.edges {
+                section(s, mut v, "edges", "Edges", 68.0) { v =>
+                    option(s, mut v, "sharp", "Sharp", .Edges(.Sharp), look.edges is .Sharp, .Edges(.Sharp))
+                    option(s, mut v, "round", "Round", .Edges(.Round), look.edges is .Round, .Edges(.Round))
+                }
+            }
+            if count > 0 { layer_controls(s, mut v) }
+        }
+    }
+    if count > 1 { arrange_options(s, count, mut v) }
+}
+
+priv const INFO_H: f32 = 40.0
+
+/// What the file is, how it is framed, and the quick changes of an image.
+priv fn image_options(a: App, s: Skin, f: Facets, look: Look, count: u64, mut v: ui.View<Msg>) {
+    if count == 1 {
+        let (name, facts) = a.image_info()
+        v.col("info", ui.Box { gap: 2.0, ..ui.Box.fixed(INNER_W, INFO_H) }) { v =>
+            v.text_box("name", fit_name(name, INNER_W - 8.0, 13.5), .Fill, line_box(13.0), v.style(ui.Style { font: ui.Font.sized(13.0, s.faces.semibold), color: .Some(s.text) }))
+            v.text_box("facts", facts, .Fill, line_box(11.5), v.style(ui.Style { font: ui.Font.sized(11.5, s.faces.normal), color: .Some(s.muted) }))
+        }
+    }
+    pair(mut v, "corners-border") { v =>
+        section(s, mut v, "corners", "Corners", HALF) { v =>
+            option(s, mut v, "sharp", "Sharp", .Edges(.Sharp), look.edges is .Sharp, .Edges(.Sharp))
+            option(s, mut v, "round", "Round", .Edges(.Round), look.edges is .Round, .Edges(.Round))
+        }
+        section(s, mut v, "border", "Frame border", HALF) { v =>
+            s.icon_button(mut v, "toggle", "Frame border", .Border, OPTION, OPTION, if f.bordered { .Active } else { .Idle }, .ToggleImageBorder)
+        }
+    }
+    section(s, mut v, "image", "Image", INNER_W) { v =>
+        s.icon_button(mut v, "reset", "Reset to 1:1", .OneToOne, OPTION, OPTION, .Idle, .ResetImage)
+        s.icon_button(mut v, "flip-h", "Flip horizontally", .Flip(.Horizontal), OPTION, OPTION, .Idle, .Flip(.Horizontal))
+        s.icon_button(mut v, "flip-v", "Flip vertically", .Flip(.Vertical), OPTION, OPTION, .Idle, .Flip(.Vertical))
+        s.icon_button(mut v, "quarter", "Rotate 90°", .Quarter, OPTION, OPTION, .Idle, .RotateQuarter)
+        s.icon_button(mut v, "replace", "Replace image", .Replace, OPTION, OPTION, .Idle, .ReplaceImage)
+    }
+}
+
+/// The name of the selected image's file, and its size in pixels and bytes.
+pub fn App.image_info(a: App) -> (str, str) {
+    let missing = ("Missing image", "Its file is not in this drawing")
+    let .Some(i) = a.ed.single() else { return missing }
+    let .Some(id) = a.ed.doc.elements[i].image_asset_id else { return missing }
+    let .Some(x) = a.assets.get(id) else { return missing }
+    (clip_name(x.name, 26), "${x.w} × ${x.h} · ${size_text(x.bytes.len())}")
+}
+
+priv const HEADS: [Head; 5] = [Head.None, Head.Arrow, Head.Triangle, Head.Dot, Head.Bar]
+
+priv fn head_label(h: Head) -> str {
+    match h { .None => "No head", .Arrow => "Arrow", .Triangle => "Triangle", .Dot => "Dot", .Bar => "Bar" }
+}
+
+priv fn width_options(s: Skin, look: Look, mut v: ui.View<Msg>) {
+    section(s, mut v, "width", "Stroke width", HALF) { v =>
+        option(s, mut v, "thin", "Thin", .Width(.Thin), look.stroke_width is .Thin, .Width(.Thin))
+        option(s, mut v, "medium", "Medium", .Width(.Medium), look.stroke_width is .Medium, .Width(.Medium))
+        option(s, mut v, "bold", "Bold", .Width(.Bold), look.stroke_width is .Bold, .Width(.Bold))
+    }
+}
+
+priv fn text_options(s: Skin, f: Facets, look: Look, mut v: ui.View<Msg>) {
+    pair(mut v, "font") { v =>
+        section(s, mut v, "family", "Font", HALF) { v =>
+            option(s, mut v, "hand", "Hand-drawn", .Family(.Hand), look.font_family is .Hand, .Family(.Hand))
+            option(s, mut v, "normal", "Normal", .Family(.Normal), look.font_family is .Normal, .Family(.Normal))
+            option(s, mut v, "code", "Code", .Family(.Code), look.font_family is .Code, .Family(.Code))
+        }
+        if f.align_text {
+            section(s, mut v, "align", "Text align", HALF) { v =>
+                option(s, mut v, "left", "Align text left", .TextAlign(.Left), look.text_align is .Left, .TextAlign(.Left))
+                option(s, mut v, "center", "Center text", .TextAlign(.Center), look.text_align is .Center, .TextAlign(.Center))
+                option(s, mut v, "right", "Align text right", .TextAlign(.Right), look.text_align is .Right, .TextAlign(.Right))
+            }
+        }
+    }
+    section(s, mut v, "size", "Font size", INNER_W) { v =>
+        let sizes: [(str, f32, str); 4] = [("S", FONT_S, "Small"), ("M", FONT_M, "Medium"), ("L", FONT_L, "Large"), ("XL", FONT_XL, "Extra large")]
+        for i in 0..4 {
+            let (name, size, meaning) = sizes[i]
+            let on = look.font_size == size
+            let style = v.style(ui.Style {
+                radius: 7.0
+                bg: .Some(if on { s.active } else { ui.Color.clear() })
+                hover_bg: if on { .None } else { .Some(s.hover) }
+                color: .Some(if on { s.accent } else { s.text })
+                font: ui.Font.aligned(12.5, s.faces.medium, .Center)
+            })
+            v.button_box(name, name, .Fixed { pt: 34.0 }, .Fixed { pt: OPTION }, style, .Do(.Set(.Size(size))))
+            v.describe_label("$meaning text")
+        }
+    }
+}
+
+priv fn opacity_slider(s: Skin, opacity: f32, mut v: ui.View<Msg>) {
+    let percent = std.f32.round(opacity * 100.0).to_u64()
+    v.row("opacity", ui.Box { gap: 5.0, align: .Center, ..ui.Box.fixed(INNER_W, 22.0) }) { v =>
+        let font = ui.Font.sized(11.5, s.faces.medium)
+        v.text_box("title", "Opacity", .Fixed { pt: 48.0 }, line_box(11.5), v.style(ui.Style { font, color: .Some(s.muted) }))
+        let track: f32 = 122.0
+        v.stack("slider", ui.Box.fixed(track, 22.0)) { v =>
+            let x = opacity * (track - 14.0)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 9.0, track, 4.0), fill: s.line, radius: 2.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 9.0, x + 7.0, 4.0), fill: s.accent, radius: 2.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 4.0, 14.0, 14.0), fill: s.panel, radius: 7.0, border_w: 2.0, border_color: s.accent })
+        }
+        v.on_drag { ev => .Some(.Opacity { to: ev.ratio_x(), done: ev.kind is .End | .Cancel }) }
+        v.describe_label("Opacity")
+        v.describe_range(opacity * 100.0, 0.0, 100.0, false, true)
+        let value_font = ui.Font.aligned(11.5, s.faces.medium, .Right)
+        v.text_box("value", "$percent%", .Fixed { pt: 38.0 }, .Hug, v.style(ui.Style { font: value_font, color: .Some(s.muted) }))
+    }
+}
+
+priv fn layer_controls(s: Skin, mut v: ui.View<Msg>) {
+    section(s, mut v, "layers", "Layers", 140.0) { v =>
+        s.icon_button(mut v, "back", "Send to back", .Order(.Back), OPTION, OPTION, .Idle, .Order(.Back))
+        s.icon_button(mut v, "backward", "Send backward", .Order(.Backward), OPTION, OPTION, .Idle, .Order(.Backward))
+        s.icon_button(mut v, "forward", "Bring forward", .Order(.Forward), OPTION, OPTION, .Idle, .Order(.Forward))
+        s.icon_button(mut v, "front", "Bring to front", .Order(.Front), OPTION, OPTION, .Idle, .Order(.Front))
+    }
+}
+
+priv fn arrange_options(s: Skin, count: u64, mut v: ui.View<Msg>) {
+    if count > 1 {
+        section(s, mut v, "align", "Align", INNER_W) { v =>
+            let ways: [(Align, str); 6] = [(.Left, "Align left"), (.Center, "Align center"), (.Right, "Align right"), (.Top, "Align top"), (.Middle, "Align middle"), (.Bottom, "Align bottom")]
+            for i in 0..6 { s.icon_button(mut v, ways[i].1, ways[i].1, .Align(ways[i].0), OPTION, OPTION, .Idle, .Align(ways[i].0)) }
+        }
+    }
+    if count > 2 {
+        section(s, mut v, "distribute", "Distribute", INNER_W) { v =>
+            s.icon_button(mut v, "across", "Distribute horizontally", .Distribute(.Horizontal), OPTION, OPTION, .Idle, .Distribute(.Horizontal))
+            s.icon_button(mut v, "down", "Distribute vertically", .Distribute(.Vertical), OPTION, OPTION, .Idle, .Distribute(.Vertical))
+        }
+    }
+}
+
+/// Actions stay reachable when a long selection has more options than fit on screen.
+priv fn panel_actions(a: App, s: Skin, count: u64, mut v: ui.View<Msg>) {
+    let grouped = a.ed.any_selected({ e => e.group_id.is_some() })
+    let locked = a.ed.all_locked()
+    rule(s, mut v, "footer-rule")
+    v.row("actions", ui.Box { justify: .SpaceBetween, ..ui.Box.fixed(INNER_W, OPTION) }) { v =>
+        s.icon_button(mut v, "duplicate", "Duplicate", .Duplicate, OPTION, OPTION, .Idle, .Duplicate)
+        s.icon_button(mut v, "group", "Group", .Group, OPTION, OPTION, if count > 1 { .Idle } else { .Off }, .Group)
+        s.icon_button(mut v, "ungroup", "Ungroup", .Ungroup, OPTION, OPTION, if grouped { .Idle } else { .Off }, .Ungroup)
+        s.icon_button(mut v, "lock", if locked { "Unlock" } else { "Lock" }, if locked { .Lock } else { .Unlock }, OPTION, OPTION, if locked { .Active } else { .Idle }, .ToggleLock)
+        s.icon_button(mut v, "delete", "Delete", .Trash, OPTION, OPTION, if locked { .Off } else { .Idle }, .Delete)
+    }
+}

@@ -1,0 +1,100 @@
+/// Tests for the hand-drawn strokes and the text layout.
+namespace blood_draw
+
+priv fn rough_box(seed: u64, roughness: Roughness) -> Element {
+    Element { kind: .Rectangle, x: 10.0, y: 10.0, w: 200.0, h: 120.0, seed, look: Look { roughness, fill_color: .Some(0xA5D8FF) } }
+}
+
+/// The furthest any stroke of `e` strays outside its box.
+priv fn stray(e: Element) -> f32 {
+    let far: f32 = 0.0
+    for s in e.sketch().outline {
+        for p in [s.a, s.at(0.5), s.b] {
+            far = std.f32.max(far, std.f32.max(std.f32.max(e.x - p.x, p.x - e.bounds().right()), std.f32.max(e.y - p.y, p.y - e.bounds().bottom())))
+        }
+    }
+    far
+}
+
+test "the same seed always draws the same strokes" {
+    let e = rough_box(42, .Artist)
+    let same = rough_box(42, .Artist)
+    assert e.sketch().outline == same.sketch().outline
+    assert e.hatching(9.0) == same.hatching(9.0)
+    assert e.sketch().outline != rough_box(43, .Artist).sketch().outline
+}
+
+test "strokes do not change when an element moves" {
+    let e = rough_box(42, .Cartoonist)
+    let moved = e.clone()
+    moved.x += 640.0
+    let a = e.sketch().outline
+    let b = moved.sketch().outline
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert (b[i].a.x - a[i].a.x - 640.0).abs() < 0.01 }
+}
+
+test "a sloppier hand strays further" {
+    let (calm, loose, wild) = (stray(rough_box(7, .Architect)), stray(rough_box(7, .Artist)), stray(rough_box(7, .Cartoonist)))
+    assert calm <= loose
+    assert loose < wild
+    assert wild < 20.0
+}
+
+test "random values stay in range and repeat for a seed" {
+    let a = Rng.new(5)
+    let b = Rng.new(5)
+    for _ in 0..1000 {
+        let v = a.next()
+        assert v >= 0.0 && v < 1.0
+        assert v == b.next()
+    }
+}
+
+test "hatch lines stay inside the outline and a tighter gap gives more of them" {
+    let e = Element { kind: .Diamond, w: 200.0, h: 200.0, look: Look { fill_color: .Some(0xA5D8FF), edges: .Sharp } }
+    let wide = e.hatching(20.0)
+    assert !wide.is_empty()
+    assert e.hatching(8.0).len() > wide.len()
+    for s in wide { assert Bounds { x: -6.0, y: -6.0, w: 212.0, h: 212.0 }.contains(s.at(0.5)) }
+}
+
+test "cross-hatch adds lines in the other direction" {
+    let e = rough_box(3, .Artist)
+    e.look.fill_style = .Hachure
+    let one = e.hatching(10.0).len()
+    e.look.fill_style = .CrossHatch
+    assert e.hatching(10.0).len() > one
+}
+
+test "text wraps at the width it has and keeps every character" {
+    let text = "Retry payments with an idempotency key"
+    let lines = break_lines(text, .Hand, 20.0, .Some(160.0))
+    assert lines.len() >= 2
+    for l in lines { assert l.w <= 160.5 }
+    assert break_lines(text, .Hand, 20.0, .None).len() == 1
+    assert break_lines("a\nb\n", .Normal, 16.0, .None).len() == 3
+}
+
+test "the caret goes to the character that was clicked and back" {
+    let e = Element { kind: .Text, x: 100.0, y: 40.0, text: "Hello board\nsecond" }
+    e.fit_text()
+    for at in [0u64, 5, 11, 12, 18] {
+        let p = e.caret_pos(at)
+        assert e.caret_at(pt(p.x + 0.1, p.y + 5.0)) == at
+    }
+}
+
+test "text edits work on whole characters and words" {
+    let e = Element { kind: .Text, text: "año nuevo" }
+    let t = TextEdit { id: 1, caret: 3, anchor: 3 }
+    let none = ui.Mods {}
+    assert t.key(mut e, .Backspace, none, true)
+    assert e.text == "ao nuevo"
+    assert t.key(mut e, .End, none, true)
+    assert t.key(mut e, .Backspace, ui.Mods { opt: true }, true)
+    assert e.text == "ao "
+    assert t.key(mut e, .Home, ui.Mods { shift: true }, true)
+    t.replace(mut e.text, "x")
+    assert e.text == "x"
+}

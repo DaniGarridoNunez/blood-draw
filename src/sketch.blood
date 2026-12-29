@@ -1,0 +1,207 @@
+/// The hand-drawn look: turns an element into strokes and fill pieces in world units.
+/// Every offset comes from the element's seed, so the same element always gives the same strokes.
+namespace blood_draw
+
+/// A small deterministic random stream.
+@derive(Copy, Eq, Show)
+pub struct Rng { state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: std.hash.mix64(seed) } }
+
+/// The next value in `0.0..1.0`.
+pub fn Rng.next(mut r: Rng) -> f32 {
+    r.state = r.state.wrapping_add(0x9E3779B97F4A7C15)
+    (std.hash.mix64(r.state) >> 40).to_f32() / 16777216.0
+}
+
+/// The next value in `-by..by`.
+pub fn Rng.spread(mut r: Rng, by: f32) -> f32 { (r.next() * 2.0 - 1.0) * by }
+
+pub fn Rng.nudge(mut r: Rng, p: Pt, by: f32) -> Pt {
+    let dx = r.spread(by)
+    pt(p.x + dx, p.y + r.spread(by))
+}
+
+/// The strokes of an element: its outline, then the solid parts of its arrow heads.
+pub struct Sketch {
+    pub outline: Vec<Seg> = []
+    pub heads: Vec<Seg> = []
+    pub solids: Vec<[Pt; 3]> = []
+    pub dots: Vec<Pt> = []
+}
+
+/// How far, in world units, the first pass of a rough line strays from the exact one.
+priv const WOBBLE: f32 = 1.5
+/// Longer lines stray less for their length, as a steady hand does.
+priv fn steadiness(length: f32) -> f32 {
+    if length < 200.0 { std.f32.min(length / 40.0, 1.0) } else if length > 500.0 { 0.5 } else { 1.0 - (length - 200.0) / 600.0 }
+}
+
+/// A line drawn by hand: both ends stray and the middle bows to one side.
+priv fn rough_line(mut r: Rng, a: Pt, b: Pt, amount: f32) -> Seg {
+    let length = a.dist(b)
+    let stray = WOBBLE * amount * steadiness(length)
+    let bow = r.spread(std.f32.min(length / 200.0, 1.5) * amount * 2.0)
+    let from = r.nudge(a, stray)
+    let to = r.nudge(b, stray)
+    let side = to.sub(from).unit().normal().times(bow)
+    Seg.curve(from, r.nudge(from.lerp(to, 0.4 + r.next() * 0.2), stray).add(side), to)
+}
+
+/// One pass over a joined path. Neighbours share their strayed joint, so curves stay whole.
+priv fn rough_pass(mut r: Rng, path: [Seg], closed: bool, amount: f32) -> Vec<Seg> {
+    let n = path.len()
+    let joints: Vec<Pt> = []
+    for s in path { joints.push(r.nudge(s.a, WOBBLE * 0.6 * amount * steadiness(s.a.dist(s.b)))) }
+    joints.push(if closed { joints[0] } else { r.nudge(path[n - 1].b, WOBBLE * 0.6 * amount) })
+    let out: Vec<Seg> = []
+    for i in 0..n {
+        let s = path[i]
+        let a = joints[i]
+        let b = joints[i + 1]
+        let drift = a.sub(s.a).lerp(b.sub(s.b), 0.5)
+        let ctrl = s.c.add(drift)
+        if !s.curved {
+            let length = a.dist(b)
+            let bow = r.spread(std.f32.min(length / 200.0, 1.5) * amount * 2.0)
+            ctrl = ctrl.add(b.sub(a).unit().normal().times(bow))
+        }
+        out.push(Seg.curve(a, ctrl, b))
+    }
+    out
+}
+
+priv fn rough_ellipse(mut r: Rng, b: Bounds, amount: f32) -> Vec<Seg> {
+    let stray = WOBBLE * amount * steadiness(std.f32.min(b.w, b.h))
+    let ctrl = [r.nudge(p, stray) for p in ellipse_controls(b)]
+    closed_curve(ctrl)
+}
+
+/// The outline of `e`, one pass when it is exact, dashed or freehand, two passes when it is rough.
+priv fn sketch_outline(e: Element) -> Vec<Seg> {
+    let path = e.path()
+    let amount = e.look.roughness.amount()
+    if path.is_empty() || amount == 0.0 || e.kind is .Freedraw | .Image | .Frame | .StickyNote { return path }
+    let r = Rng.new(e.seed)
+    let passes: u64 = if e.look.stroke_style is .Solid { 2 } else { 1 }
+    let out: Vec<Seg> = []
+    for pass in 0..passes {
+        let k = if pass == 0 { amount } else { amount * 0.7 }
+        let strokes = if e.kind is .Ellipse {
+            rough_ellipse(mut r, e.bounds(), k)
+        } else if e.look.edges is .Sharp && !e.kind.is_linear() {
+            [rough_line(mut r, s.a, s.b, k) for s in path]
+        } else {
+            rough_pass(mut r, path, !e.kind.is_linear(), k)
+        }
+        out.append_move(move strokes)
+    }
+    out
+}
+
+/// Length of an arrow head on a line `length` long.
+pub fn head_size(width: f32, length: f32) -> f32 { std.f32.min(8.0 + width * 4.5, length * 0.45) }
+
+/// Draws `head` at `tip`, pointing away from `from`.
+priv fn add_head(mut out: Sketch, mut r: Rng, head: Head, tip: Pt, from: Pt, size: f32, amount: f32) {
+    let back = from.sub(tip).unit()
+    let left = tip.add(back.rotate(Pt {}, 0.42).times(size))
+    let right = tip.add(back.rotate(Pt {}, -0.42).times(size))
+    match head {
+        .None => ()
+        .Arrow => {
+            out.heads.push(rough_line(mut r, left, tip, amount * 0.6))
+            out.heads.push(rough_line(mut r, right, tip, amount * 0.6))
+        }
+        .Triangle => {
+            out.solids.push([tip, left, right])
+            out.heads.push(Seg.line(tip, left))
+            out.heads.push(Seg.line(left, right))
+            out.heads.push(Seg.line(right, tip))
+        }
+        .Dot => out.dots.push(tip)
+        .Bar => {
+            let half = back.normal().times(size * 0.5)
+            out.heads.push(rough_line(mut r, tip.add(half), tip.sub(half), amount * 0.6))
+        }
+    }
+}
+
+/// Everything drawn with the stroke color, in the element's place in the world.
+pub fn Element.sketch(e: Element) -> Sketch {
+    let c = e.center()
+    let out = Sketch { outline: [s.rotate(c, e.angle) for s in sketch_outline(e)] }
+    if !e.kind.is_linear() { return out }
+    // The line stops at both sides of its label.
+    if e.label_gap() is .Some(gap) { out.outline = cut_out(out.outline, gap) }
+    let line = e.outline()
+    if line.len() < 2 { return out }
+    let last = line.len() - 1
+    let length: f32 = 0.0
+    for i in 1..line.len() { length += line[i - 1].dist(line[i]) }
+    let size = head_size(e.look.stroke_width.px(), length)
+    let amount = e.look.roughness.amount()
+    let r = Rng.new(e.seed ^ 0xA5A5)
+    add_head(mut out, mut r, e.look.start_head, line[0], along(line, size, true), size, amount)
+    add_head(mut out, mut r, e.look.end_head, line[last], along(line, size, false), size, amount)
+    out
+}
+
+/// The point `reach` into the line from one end, which gives a head its direction on a curve.
+priv fn along(line: [Pt], reach: f32, from_start: bool) -> Pt {
+    let n = line.len()
+    let left = reach
+    for i in 1..n {
+        let a = if from_start { line[i - 1] } else { line[n - i] }
+        let b = if from_start { line[i] } else { line[n - i - 1] }
+        let d = a.dist(b)
+        // A point pressed just now has the loose end on it, and that piece has no direction yet.
+        if d < 0.001 { continue }
+        if d >= left { return a.lerp(b, left / d) }
+        left -= d
+    }
+    if from_start { line[n - 1] } else { line[0] }
+}
+
+priv const HATCH_ANGLE: f32 = 0.7155850
+/// World units between hatch lines per world unit of stroke width.
+priv const HATCH_GAP: f32 = 4.0
+
+pub fn hatch_gap(w: StrokeWidth) -> f32 { w.px() * HATCH_GAP }
+
+/// Parallel lines at `angle`, `gap` apart, clipped to the closed outline `poly`.
+pub fn hatch(poly: [Pt], center: Pt, angle: f32, gap: f32) -> Vec<Seg> {
+    let turned = [p.rotate(center, angle) for p in poly]
+    let box = Bounds.around(turned)
+    let n = turned.len()
+    let out: Vec<Seg> = []
+    if gap <= 0.0 { return out }
+    let y = box.y + gap / 2.0
+    while y < box.bottom() {
+        let cuts: Vec<f32> = []
+        for i in 0..n {
+            let a = turned[i]
+            let b = turned[(i + 1) % n]
+            if (a.y > y) != (b.y > y) { cuts.push(a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y)) }
+        }
+        cuts.sort_by { (a: f32, b: f32) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        for k in 0..cuts.len() / 2 {
+            let a = pt(cuts[2 * k], y).rotate(center, -angle)
+            let b = pt(cuts[2 * k + 1], y).rotate(center, -angle)
+            if a.dist(b) > 1.0 { out.push(Seg.line(a, b)) }
+        }
+        y += gap
+    }
+    out
+}
+
+/// The hachure or cross-hatch lines of a filled shape. `gap` widens when lines would touch on screen.
+pub fn Element.hatching(e: Element, gap: f32) -> Vec<Seg> {
+    let c = e.center()
+    let poly = flatten(e.path())
+    let lines = hatch(poly, c, HATCH_ANGLE, gap)
+    if e.look.fill_style is .CrossHatch { lines.append_move(hatch(poly, c, -HATCH_ANGLE, gap)) }
+    let r = Rng.new(e.seed ^ 0x5A5A)
+    let amount = e.look.roughness.amount() * 0.6
+    [(if amount == 0.0 { s } else { rough_line(mut r, s.a, s.b, amount) }).rotate(c, e.angle) for s in lines]
+}
